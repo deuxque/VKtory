@@ -2,6 +2,8 @@
 //! textures filled from title memory may be made, which idle ones are let go, and making them
 //! again when a slot or a copy names them; and what holds the card's memory (`mem_report`).
 
+#[path = "vramline.rs"]
+mod vramline;
 use crate::{img_bytes, residency, VulkanBackend};
 use ash::vk;
 use umem::switches::{Kind, Switch};
@@ -64,10 +66,6 @@ impl VulkanBackend {
         // VRAM keeps a quarter of the budget or 4 GiB free (was a tenth or 2 GiB, as GTT still does): at 14.0 of
         // 16.3 GB the compositor could no longer pin its framebuffer (kernel -ENOMEM) and the desktop froze
         // (manual-prison-2320, 2026-11-28). Interim until the line covers all our VRAM (queue row 5, vram-2).
-        let line = |budget: u64, vram: bool| {
-            let free = if vram { (budget / 4).max(4 << 30) } else { (budget / 10).max(2 << 30) };
-            budget / 100 * 100u64.saturating_sub((free * 100).div_ceil(budget.max(1))).clamp(50, 90)
-        };
         let v = tm.m.budget(umem::Kind::Vram);
         let g = gtt_budget(tm);
         if v.heap_budget == 0 {
@@ -90,8 +88,12 @@ impl VulkanBackend {
         // (srclife.rs), and their free space cannot take a texture made in VRAM, nor the card's a spilled one.
         let vram_free = self.arena.free_where(|ty| self.device_local(ty));
         let gtt_free = self.arena.free_where(|ty| !self.device_local(ty));
-        let ov = past_line(v.heap_usage, kept, vram_free, line(v.heap_budget, true));
-        let og = if g.heap_budget == 0 { i64::MIN / 2 } else { past_line(g.heap_usage, 0, gtt_free, line(g.heap_budget, false)) };
+        let ov = past_line(v.heap_usage, kept, vram_free, vramline::line(v.heap_budget, true).line);
+        let og = if g.heap_budget == 0 {
+            i64::MIN / 2
+        } else {
+            past_line(g.heap_usage, 0, gtt_free, vramline::line(g.heap_budget, false).line)
+        };
         Some((ov, og, v.heap_budget))
     }
 
@@ -258,7 +260,14 @@ impl VulkanBackend {
         let gtt_free = self.arena.free_where(|ty| !self.device_local(ty));
         let heaps = self.tm.as_ref().map(|t| {
             let (v, g) = (t.m.budget(umem::Kind::Vram), residency::gtt_budget(t));
-            format!("; VRAM {}/{} MB, GTT {}/{} MB (use/budget)", v.heap_usage >> 20, v.heap_budget >> 20, g.heap_usage >> 20, g.heap_budget >> 20)
+            let (vl, gl) = (vramline::line(v.heap_budget, true), vramline::line(g.heap_budget, false));
+            format!(
+                "; VRAM {}/{} MB, GTT {}/{} MB (use/budget); reserves: VRAM keep {} MB, line {} MB ({}%), GTT keep {} MB, line {} MB ({}%); refused both {}, refused slots {}",
+                v.heap_usage >> 20, v.heap_budget >> 20, g.heap_usage >> 20, g.heap_budget >> 20,
+                vl.keep >> 20, vl.line >> 20, vl.pct,
+                gl.keep >> 20, gl.line >> 20, gl.pct,
+                self.life.refused_both, self.refused_slots.len(),
+            )
         }).unwrap_or_default();
         let kept_b: u64 = self.kept_shown.values().map(|(_, i)| approx(i)).sum();
         let temps: u64 = self.inflight_temps.iter().flat_map(|(_, b)| b.iter()).map(|b| b.size).sum();
@@ -324,7 +333,7 @@ impl VulkanBackend {
 /// (resource.rs `evict_unused`: "free space in the heaps of textures takes the card's memory but is not
 /// in use", `placement::free_bytes`); it has no GTT line.
 pub(crate) fn past_line(usage: u64, kept: u64, free: u64, line: u64) -> i64 {
-    (usage + kept).saturating_sub(free) as i64 - line as i64
+    vramline::past_by(usage, kept, free, line)
 }
 
 /// umem's GTT budget, with `heap_budget` cut at `VKB_GTT_BUDGET_GB` when set. The driver's GTT budget follows the
