@@ -91,20 +91,33 @@ impl Life {
     }
 }
 
-impl VulkanBackend {
-    /// Where a texture filled from title memory is made now (`room_for_textures` decides the VRAM line). Sets
-    /// `Life::next_in_gtt` for the `make_image` that follows when it is GTT.
-    pub(crate) fn texture_place(&mut self) -> Place {
-        if self.room_for_textures() {
-            return Place::Vram;
-        }
-        let gtt_room = self.over_line().is_none_or(|(_, g, _)| g < 0);
-        if gtt_room {
-            self.life.next_in_gtt = true;
-            return Place::Gtt;
-        }
-        self.life.refused_both += 1;
+/// Maps `(vram_open, gtt_open)` room flags to a texture placement tier.
+pub(crate) fn place_from(vram: bool, gtt: bool) -> Place {
+    if vram {
+        Place::Vram
+    } else if gtt {
+        Place::Gtt
+    } else {
         Place::None
+    }
+}
+
+impl VulkanBackend {
+    /// Where a texture filled from title memory is made now, using the shared cached room probe
+    /// (`texture_room`). Sets `Life::next_in_gtt` for the `make_image` that follows when it is GTT.
+    pub(crate) fn texture_place(&mut self) -> Place {
+        let (vram, gtt) = self.texture_room();
+        match place_from(vram, gtt) {
+            Place::Vram => Place::Vram,
+            Place::Gtt => {
+                self.life.next_in_gtt = true;
+                Place::Gtt
+            }
+            Place::None => {
+                self.life.refused_both += 1;
+                Place::None
+            }
+        }
     }
 
     /// The memory type for a texture image in GTT: host-visible, not device-local, write-combined (not cached)

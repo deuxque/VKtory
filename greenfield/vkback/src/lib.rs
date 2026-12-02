@@ -361,7 +361,7 @@ pub struct VulkanBackend {
     naming: HashMap<u64, u32>,
     unnamed: idle::Unnamed,
     frame_no: u64,
-    room_at: (std::time::Instant, bool),
+    room_at: residency::RoomGate,
     /// When the command pool was last trimmed (`trim_pool`).
     pool_trimmed: std::time::Instant,
     /// Textures let go idle, textures refused for want of room.
@@ -769,7 +769,7 @@ impl VulkanBackend {
                 naming: HashMap::new(),
                 unnamed: Default::default(),
                 frame_no: 0,
-                room_at: (std::time::Instant::now(), true),
+                room_at: residency::RoomGate::new(),
                 pool_trimmed: std::time::Instant::now(),
                 let_go: (0, 0),
                 twins: HashMap::new(),

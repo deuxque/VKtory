@@ -98,28 +98,29 @@ impl VulkanBackend {
     /// Whether textures filled from title memory may be made now (under both lines). Asked at most
     /// every 100 ms. `VKB_TEXTURE_ROOM=0`: always.
     pub(crate) fn room_for_textures(&mut self) -> bool {
+        self.texture_room().0
+    }
+
+    /// Cached `(vram_open, gtt_open)` room check (100 ms TTL, invalidated by `let_go_idle`).
+    /// On a fresh probe with either heap open, drains up to `REFUSED_DRAIN_BATCH` slots from
+    /// `refused_slots` into `uncache` + `retry_slots` while keeping the cache valid for the TTL
+    /// so retried textures settle before the next probe. `VKB_TEXTURE_ROOM=0`: always open.
+    pub(crate) fn texture_room(&mut self) -> (bool, bool) {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *OFF.get_or_init(|| crate::envc!("VKB_TEXTURE_ROOM").is_ok_and(|v| v == "0")) {
-            return true;
+            return (true, true);
         }
-        if self.room_at.0.elapsed().as_millis() < 100 {
-            return self.room_at.1;
+        let now = std::time::Instant::now();
+        if let Some(pair) = self.room_at.cached(now) {
+            return pair;
         }
-        // The card's line alone: a texture made now goes into VRAM (`texture_place`), which takes no GTT. Asking for
-        // GTT's line too refused VRAM textures whenever GTT was full, and GTT holds mostly title memory (13.3 of
-        // 15.4 GB in GTT with 0.5 GB of it textures), so a full GTT refused textures with the card under its line.
-        let room = self.over_line().is_none_or(|(v, _, _)| v < 0);
-        // Room again: the refused slots are forgotten in Live's slot cache and written again from
-        // title memory at the next Execute (`retry_slots`; not before: each refusal is a write,
-        // tex-r25 refused 3 million). victory-gpu sends a slot only when the title writes it
-        // (`descriptor::sent`); without the retry they stayed null (heapsync/hs4: grass, trees).
-        if room && !self.room_at.1 {
-            let refused: Vec<u64> = self.refused_slots.drain().collect();
-            self.uncache.extend_from_slice(&refused);
-            self.retry_slots.extend(refused);
+        let sample = self.over_line();
+        let (vram, gtt, batch) = self.room_at.apply_probe(now, sample, &mut self.refused_slots);
+        if !batch.is_empty() {
+            self.uncache.extend_from_slice(&batch);
+            self.retry_slots.extend(batch);
         }
-        self.room_at = (std::time::Instant::now(), room);
-        room
+        (vram, gtt)
     }
 
     /// The D3D12 path's `let_go_idle` with its keep rule (`vram_keep`), at each present, for the
@@ -147,7 +148,7 @@ impl VulkanBackend {
             return;
         }
         self.texw.publish();
-        self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        self.room_at.invalidate();
         self.pf("tex: let go idle (sweep)", t0);
     }
 
@@ -342,11 +343,108 @@ pub(crate) fn gtt_budget(tm: &crate::tmem::TitleMemory) -> umem::Budget {
     g
 }
 
+/// Refused slots drained into `uncache` + `retry_slots` at most per fresh budget probe (100 ms TTL).
+pub(crate) const REFUSED_DRAIN_BATCH: usize = 64;
+const ROOM_TTL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Cached `(vram_open, gtt_open)` room gate with per-heap `-2%` resume hysteresis and 100 ms TTL.
+pub(crate) struct RoomGate {
+    checked_at: Option<std::time::Instant>,
+    vram_open: bool,
+    gtt_open: bool,
+}
+
+impl RoomGate {
+    pub(crate) fn new() -> Self {
+        Self { checked_at: None, vram_open: true, gtt_open: true }
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.checked_at = None;
+    }
+
+    /// Cached `(vram_open, gtt_open)` if the last probe is still within `ROOM_TTL`.
+    pub(crate) fn cached(&self, now: std::time::Instant) -> Option<(bool, bool)> {
+        let at = self.checked_at?;
+        (now.saturating_duration_since(at) < ROOM_TTL).then_some((self.vram_open, self.gtt_open))
+    }
+
+    /// Applies a fresh `over_line()` sample, updates both heaps with `-2%` resume hysteresis,
+    /// records `now`, and drains up to `REFUSED_DRAIN_BATCH` refused slots when either heap is open.
+    pub(crate) fn apply_probe<S: std::hash::BuildHasher>(
+        &mut self,
+        now: std::time::Instant,
+        sample: Option<(i64, i64, u64)>,
+        refused: &mut std::collections::HashSet<u64, S>,
+    ) -> (bool, bool, Vec<u64>) {
+        match sample {
+            Some((ov, og, budget)) => {
+                self.vram_open = next_open(self.vram_open, ov, budget);
+                self.gtt_open = next_open(self.gtt_open, og, budget);
+            }
+            None => {
+                self.vram_open = true;
+                self.gtt_open = true;
+            }
+        }
+        self.checked_at = Some(now);
+        let drained = if (self.vram_open || self.gtt_open) && !refused.is_empty() {
+            drain_refused_batch(refused, REFUSED_DRAIN_BATCH)
+        } else {
+            Vec::new()
+        };
+        (self.vram_open, self.gtt_open, drained)
+    }
+
+    #[cfg(test)]
+    fn poll<S: std::hash::BuildHasher>(
+        &mut self,
+        now: std::time::Instant,
+        refused: &mut std::collections::HashSet<u64, S>,
+        probe: impl FnOnce() -> Option<(i64, i64, u64)>,
+    ) -> (bool, bool, bool, Vec<u64>) {
+        if let Some((v, g)) = self.cached(now) {
+            return (v, g, false, Vec::new());
+        }
+        let (v, g, drained) = self.apply_probe(now, probe(), refused);
+        (v, g, true, drained)
+    }
+}
+
+/// Per-heap hysteresis transition: while open, closes at `over >= 0`; while closed, stays closed
+/// until `over <= -(budget / 50)` (and `< 0`, so `budget == 0` stays closed at `over == 0`).
+pub(crate) fn next_open(was_open: bool, over: i64, budget: u64) -> bool {
+    if was_open {
+        over < 0
+    } else {
+        let margin = i64::try_from(budget / 50).unwrap_or(i64::MAX);
+        over < 0 && over <= -margin
+    }
+}
+
+/// Drains up to `limit` slot addresses from `refused`.
+fn drain_refused_batch<S: std::hash::BuildHasher>(refused: &mut std::collections::HashSet<u64, S>, limit: usize) -> Vec<u64> {
+    let take = refused.len().min(limit);
+    let mut out = Vec::with_capacity(take);
+    for &addr in refused.iter().take(take) {
+        out.push(addr);
+    }
+    for &addr in &out {
+        refused.remove(&addr);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::past_line;
+    use super::{next_open, past_line, RoomGate, REFUSED_DRAIN_BATCH, ROOM_TTL};
+    use crate::srclife::{place_from, Place};
+    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
 
+    const MIB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
+    const BUDGET_8G: u64 = 8176 * MIB;
 
     #[test]
     fn free_arena_bytes_are_not_counted_as_used() {
@@ -369,5 +467,98 @@ mod tests {
     #[test]
     fn more_free_than_used_saturates() {
         assert_eq!(past_line(GB, 0, 2 * GB, 13 * GB), -(13 * GB as i64));
+    }
+
+    #[test]
+    fn vram_permanently_over_gtt_recovers_drains_refused_slots() {
+        let mut gate = RoomGate::new();
+        let mut refused: HashSet<u64> = (0..100).collect();
+        let t0 = Instant::now();
+        let vram_over = (5 * GB) as i64;
+        // Both heaps over line: refused_slots must not drain.
+        let (v, g, probed, drained) = gate.poll(t0, &mut refused, || Some((vram_over, 10 * MIB as i64, BUDGET_8G)));
+        assert!(!v && !g && probed && drained.is_empty());
+        assert_eq!(place_from(v, g), Place::None);
+        // VRAM stays +5 GiB, GTT drops to -3%: GTT reopens and drains up to 64 refused slots.
+        let gtt_under = -((BUDGET_8G / 100 * 3) as i64);
+        let (v, g, probed, drained) = gate.poll(t0 + ROOM_TTL, &mut refused, || Some((vram_over, gtt_under, BUDGET_8G)));
+        assert!(!v && g && probed);
+        assert_eq!(place_from(v, g), Place::Gtt);
+        assert_eq!(drained.len(), REFUSED_DRAIN_BATCH);
+        assert_eq!(refused.len(), 100 - REFUSED_DRAIN_BATCH);
+    }
+
+    #[test]
+    fn hysteresis_blocks_oscillation_between_zero_and_minus_two_pct() {
+        let one_pct = (BUDGET_8G / 100) as i64;
+        let two_pct = (BUDGET_8G / 50) as i64;
+        assert!(!next_open(false, MIB as i64, BUDGET_8G));
+        assert!(!next_open(false, -one_pct, BUDGET_8G));
+        assert!(!next_open(false, -two_pct + 1, BUDGET_8G));
+        assert!(next_open(false, -two_pct, BUDGET_8G));
+        // Once open, stays open at -1% and closes at 0.
+        assert!(next_open(true, -one_pct, BUDGET_8G));
+        assert!(next_open(true, -1, BUDGET_8G));
+        assert!(!next_open(true, 0, BUDGET_8G));
+        // Zero budget never divides by zero and stays closed at 0.
+        assert!(!next_open(false, 0, 0));
+        assert!(next_open(false, -1, 0));
+    }
+
+    #[test]
+    fn ttl_paced_bounded_drain_no_burst_and_stops_on_pressure() {
+        let mut gate = RoomGate::new();
+        let mut refused: HashSet<u64> = (0..200).collect();
+        let t0 = Instant::now();
+        let vram_over = (5 * GB) as i64;
+        let gtt_ok = -((BUDGET_8G / 100 * 3) as i64);
+        let mut probes = 0usize;
+        // Probe #1: drains 64.
+        let (_, _, p1, d1) = gate.poll(t0, &mut refused, || { probes += 1; Some((vram_over, gtt_ok, BUDGET_8G)) });
+        assert!(p1 && d1.len() == REFUSED_DRAIN_BATCH && refused.len() == 136 && probes == 1);
+        // Within TTL: 0 drained, 0 extra probes.
+        for ms in [10, 50, 99] {
+            let (_, _, p, d) = gate.poll(t0 + Duration::from_millis(ms), &mut refused, || { probes += 1; Some((vram_over, gtt_ok, BUDGET_8G)) });
+            assert!(!p && d.is_empty());
+        }
+        assert_eq!(probes, 1);
+        // Probe #2 after TTL: drains next 64.
+        let (_, _, p2, d2) = gate.poll(t0 + ROOM_TTL, &mut refused, || { probes += 1; Some((vram_over, gtt_ok, BUDGET_8G)) });
+        assert!(p2 && d2.len() == REFUSED_DRAIN_BATCH && refused.len() == 72 && probes == 2);
+        // Probe #3 sees both heaps >= 0: stops draining immediately.
+        let (v, g, p3, d3) = gate.poll(t0 + ROOM_TTL * 2, &mut refused, || { probes += 1; Some((vram_over, 0, BUDGET_8G)) });
+        assert!(p3 && !v && !g && d3.is_empty() && refused.len() == 72 && probes == 3);
+    }
+
+    #[test]
+    fn gtt_spill_uses_cached_line_within_ttl() {
+        let mut gate = RoomGate::new();
+        let mut refused = HashSet::new();
+        let t0 = Instant::now();
+        let mut probes = 0usize;
+        for step in 0..10u64 {
+            let (v, g, _, _) = gate.poll(t0 + Duration::from_millis(step * 5), &mut refused, || {
+                probes += 1;
+                Some(((5 * GB) as i64, -(GB as i64), BUDGET_8G))
+            });
+            assert_eq!(place_from(v, g), Place::Gtt);
+        }
+        assert_eq!(probes, 1);
+        gate.invalidate();
+        let (v, g, probed, _) = gate.poll(t0 + Duration::from_millis(50), &mut refused, || {
+            probes += 1;
+            Some(((5 * GB) as i64, -(GB as i64), BUDGET_8G))
+        });
+        assert!(probed && probes == 2 && place_from(v, g) == Place::Gtt);
+    }
+
+    #[test]
+    fn vram_room_semantics_preserved() {
+        let mut gate = RoomGate::new();
+        let mut refused = HashSet::new();
+        let (v, g, _, _) = gate.poll(Instant::now(), &mut refused, || Some(((4 * GB) as i64, -(GB as i64), BUDGET_8G)));
+        assert!(!v);
+        assert!(g);
+        assert_eq!(place_from(v, g), Place::Gtt);
     }
 }
