@@ -294,8 +294,8 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
         4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
         5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-        6 => bc6(records, out, &t.bc6),
-        _ => bc7(records, out, t),
+        6 => BC6_HISTORY.with_borrow_mut(|history| bc6(records, out, &t.bc6, history)),
+        _ => BC7_HISTORY.with_borrow_mut(|history| bc7(records, out, t, history)),
     }
 }
 
@@ -775,12 +775,22 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
     p
 }
 
+thread_local! {
+    /// Per-thread BC7 history ring reused across decode calls so texture decodes
+    /// avoid per-call heap allocation and zero-init. `pick` only reads slots
+    /// written earlier in the current call (`r <= i`, `r < HISTORY`), so tail
+    /// entries from a longer prior decode are never observed.
+    static BC7_HISTORY: std::cell::RefCell<Vec<(Bc7Ep, Bc7Ix)>> =
+        std::cell::RefCell::new(vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY]);
+}
+
 fn bc7<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
+    history: &mut [(Bc7Ep, Bc7Ix)],
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+    assert_eq!(history.len(), HISTORY);
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
@@ -1075,12 +1085,20 @@ fn bc6_index_bits(mode: u8) -> u8 {
     }
 }
 
+thread_local! {
+    /// Per-thread BC6H history ring reused across decode calls. `pick` only
+    /// reads slots written earlier in the current call (`r <= i`, `r < HISTORY`).
+    static BC6_HISTORY: std::cell::RefCell<Vec<(Bc6Ep, Bc6Ix)>> =
+        std::cell::RefCell::new(vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY]);
+}
+
 fn bc6<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
+    history: &mut [(Bc6Ep, Bc6Ix)],
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+    assert_eq!(history.len(), HISTORY);
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1721,6 +1739,91 @@ mod tests {
             let anchor = 0..1 << (ix.bits[0] - 1);
             let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
             assert!(ok, "entry {k}: {:?}", ix.ix);
+        }
+    }
+
+    #[test]
+    fn thread_local_bc6_and_bc7_history_rings_match_fresh_buffers() {
+        const BC6_WIDTHS: [u8; 16] = [3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4];
+        const BC7_WIDTHS: [u8; 16] = [3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+        let t = Tables::parse(&tables()).unwrap();
+
+        let make_bc7_records = |count: usize, seed: usize| -> Vec<Vec<u8>> {
+            (0..count)
+                .map(|i| {
+                    let mut s = vec![0u8; 32];
+                    // Mix zero-ref, in-ring history refs (1..=min(i, 15)), and dictionary refs (r > i).
+                    let ix_ref = match i {
+                        0 => 0,
+                        1 => 5, // dictionary ref (> i)
+                        _ => ((i + seed) % 15 + 1).min(i) as u8,
+                    };
+                    s[2] = ix_ref;
+                    s[3] = 0; // ep_ref == ix_ref
+                    s[4] = zigzag(((i.wrapping_mul(11) + seed * 3) % 63) as i32 - 31);
+                    s[5] = zigzag(((i.wrapping_mul(7) + seed * 5) % 63) as i32 - 31);
+                    s[6] = zigzag(((i.wrapping_mul(5) + seed) % 31) as i32 - 15);
+                    s[10] = zigzag(((i + seed) % 31) as i32);
+                    s[20] = ((i + seed) & 0x3f) as u8;
+                    s[21] = ((i * 3 + seed) & 0x3f) as u8;
+                    s
+                })
+                .collect()
+        };
+
+        let make_bc6_records = |count: usize, seed: usize| -> Vec<Vec<u8>> {
+            (0..count)
+                .map(|i| {
+                    let mut s = vec![0u8; 32];
+                    let ix_ref = match i {
+                        0 => 0,
+                        1 => 7, // dictionary ref (> i)
+                        _ => ((i + seed) % 15 + 1).min(i) as u8,
+                    };
+                    s[2] = ix_ref;
+                    s[3] = 0;
+                    s[4] = zigzag(((i.wrapping_mul(9) + seed * 7) % 31) as i32 - 15);
+                    s[5] = zigzag(((i.wrapping_mul(5) + seed * 3) % 31) as i32 - 15);
+                    s[6] = zigzag(((i.wrapping_mul(3) + seed) % 15) as i32 - 7);
+                    s[30] = ((i + seed) % 14) as u8; // mode 1..=14
+                    s
+                })
+                .collect()
+        };
+
+        // Sequence: large (> HISTORY=256) -> small -> large on the same thread.
+        for (blocks_n, seed) in [(300usize, 1usize), (4, 2), (280, 3), (1, 4)] {
+            // BC7
+            let recs7 = make_bc7_records(blocks_n, seed);
+            let src7 = stream(&t, &BC7_WIDTHS, 2, &recs7);
+            let mut got7 = vec![0u8; blocks_n * 16];
+            decode(7, &src7, &mut got7, &t).unwrap();
+            let mut want7 = vec![0u8; blocks_n * 16];
+            let mut fresh7 = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+            bc7(
+                recs7.iter().map(Vec::as_slice),
+                want7.chunks_exact_mut(16),
+                &t,
+                &mut fresh7,
+            )
+            .unwrap();
+            assert_eq!(got7, want7, "BC7 mismatch for blocks={blocks_n} seed={seed}");
+
+            // BC6H
+            let recs6 = make_bc6_records(blocks_n, seed);
+            let src6 = stream(&t, &BC6_WIDTHS, 2, &recs6);
+            let mut got6 = vec![0u8; blocks_n * 16];
+            decode(6, &src6, &mut got6, &t).unwrap();
+            let mut want6 = vec![0u8; blocks_n * 16];
+            let mut fresh6 = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+            bc6(
+                recs6.iter().map(Vec::as_slice),
+                want6.chunks_exact_mut(16),
+                &t.bc6,
+                &mut fresh6,
+            )
+            .unwrap();
+            assert_eq!(got6, want6, "BC6 mismatch for blocks={blocks_n} seed={seed}");
         }
     }
 }
