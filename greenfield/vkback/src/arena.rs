@@ -2,13 +2,24 @@
 //! not per image. The title places thousands of textures anew a second during the intro, and an
 //! allocation each was most of an image's creation (tex-r10).
 use ash::vk;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
 
 /// Size of one block; images larger than a quarter of it get memory of their own. 256 MiB.
 /// The stress toggle for smaller blocks (devlost-3) is gone after the fresh-block rule ran clean.
 pub fn block() -> u64 {
     256 << 20
 }
+
+/// Debounce before freeing excess empty blocks (when >= 2 empty or another ready block has >= half a block free).
+const EMPTY_EXCESS_IDLE: Duration = Duration::from_secs(1);
+/// Cooldown before freeing the last empty spare block of a memory type under heap pressure.
+/// Option A anti-sawtooth: requires both `empty_since >= 5 s` and `last_alloc_at(ty) >= 5 s` so
+/// active allocation churn cannot oscillate against `Maker`'s `< 128 MiB` speculative pre-alloc or
+/// reintroduce synchronous fresh-block waits (`docs/learnings/device-loss.md`).
+const EMPTY_SPARE_IDLE: Duration = Duration::from_secs(5);
+/// Minimum interval between `over_line()` pressure probes when a last-spare candidate is aged.
+const PRESSURE_CHECK_EVERY: Duration = Duration::from_secs(1);
 
 struct Block {
     memory: vk::DeviceMemory,
@@ -20,11 +31,17 @@ struct Block {
     free: BTreeMap<u64, u64>,
     /// The same ranges' lengths, counted: the largest free range without a scan.
     sizes: BTreeMap<u64, u32>,
+    /// When this block became completely empty (cleared on any allocation).
+    empty_since: Option<Instant>,
 }
 
 impl Block {
     fn largest(&self) -> u64 {
         self.sizes.last_key_value().map_or(0, |(&l, _)| l)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.free.get(&0) == Some(&block())
     }
 }
 
@@ -56,10 +73,11 @@ fn size_sub(sizes: &mut Option<&mut BTreeMap<u64, u32>>, len: u64) {
 
 #[derive(Default)]
 pub struct Arena {
-    blocks: Vec<Block>,
+    /// Slots are tombstoned (`None`) on free and reused by `push_block` so live `Piece.0` indices stay valid.
+    blocks: Vec<Option<Block>>,
     /// Images made while batches submitted before them may still run: image -> the renderer serial
     /// when made (`made`, `VulkanBackend::hold_new`).
-    fresh: std::collections::HashMap<vk::Image, u64>,
+    fresh: HashMap<vk::Image, u64>,
     /// Title slot addresses held back by `hold_new`, with the serial the GPU must pass first.
     later: Vec<(u64, u64)>,
     /// The addresses in `later` (`hold_new` inserts, `release` removes): the read path asks whether
@@ -71,6 +89,10 @@ pub struct Arena {
     maker: Option<Maker>,
     /// Memory types of blocks asked of the maker and not taken yet.
     pending: Vec<u32>,
+    /// Most recent allocation attempt per memory type (Option A anti-sawtooth against `Maker`).
+    last_alloc_at: HashMap<u32, Instant>,
+    /// Last time a pressure probe ran for a last-spare empty block (throttled to `PRESSURE_CHECK_EVERY`).
+    last_pressure_check: Option<Instant>,
 }
 
 /// Blocks made ahead on thread `vkback-arena` (boat30-2, 2026-11-29): a 256 MiB vkAllocateMemory took
@@ -165,19 +187,24 @@ impl Arena {
 
     /// Blocks held and bytes free in them (diagnostics).
     pub fn usage(&self) -> (usize, u64) {
-        (self.blocks.len(), self.blocks.iter().map(|b| b.free.values().sum::<u64>()).sum())
+        (self.blocks(), self.blocks.iter().flatten().map(|b| b.free.values().sum::<u64>()).sum())
     }
 
     /// The free bytes of the blocks whose memory type `keep` takes.
     pub fn free_where(&self, keep: impl Fn(u32) -> bool) -> u64 {
-        self.blocks.iter().filter(|b| keep(b.ty)).map(|b| b.free.values().sum::<u64>()).sum()
+        self.blocks.iter().flatten().filter(|b| keep(b.ty)).map(|b| b.free.values().sum::<u64>()).sum()
     }
 
     /// Blocks with nothing in them, and the largest free range of any block (diagnostics: what
     /// freeing empty blocks would give back, and how fragmented the free bytes are).
     pub fn empty_and_largest(&self) -> (usize, u64) {
-        let empty = self.blocks.iter().filter(|b| b.free.get(&0) == Some(&block())).count();
-        (empty, self.blocks.iter().flat_map(|b| b.free.values().copied()).max().unwrap_or(0))
+        let empty = self.blocks.iter().flatten().filter(|b| b.is_empty()).count();
+        (empty, self.blocks.iter().flatten().flat_map(|b| b.free.values().copied()).max().unwrap_or(0))
+    }
+
+    /// Whether any live block is completely empty (fast path before querying the GPU timeline).
+    pub fn has_empty(&self) -> bool {
+        self.blocks.iter().flatten().any(Block::is_empty)
     }
 }
 
@@ -261,19 +288,21 @@ impl Arena {
         if req.size > block() / 4 {
             return Got::Own;
         }
+        self.last_alloc_at.insert(ty, Instant::now());
         let mut got = None;
         // (A block whose largest free range is shorter than the image is passed: the first fit would
         // scan all its ranges for nothing.)
-        for (i, b) in self.blocks.iter_mut().enumerate().filter(|(_, b)| b.ty == ty && b.ready <= done) {
+        for (i, b) in self.blocks.iter_mut().enumerate().filter_map(|(i, b)| b.as_mut().map(|b| (i, b))).filter(|(_, b)| b.ty == ty && b.ready <= done) {
             if b.largest() < req.size {
                 continue;
             }
             if let Some(off) = take_counted(&mut b.free, &mut Some(&mut b.sizes), req.size, req.alignment) {
+                b.empty_since = None;
                 got = Some((b.memory, off, (i, off, req.size)));
                 break;
             }
         }
-        let spare = self.blocks.iter().filter(|b| b.ty == ty && b.ready > done).map(|b| b.ready).min();
+        let spare = self.blocks.iter().flatten().filter(|b| b.ty == ty && b.ready > done).map(|b| b.ready).min();
         let Some((m, off, piece)) = got else {
             if let Some(r) = spare {
                 return Got::Wait(r);
@@ -285,7 +314,7 @@ impl Arena {
             return if self.new_block(dev, ty, next) { Got::Wait(next) } else { Got::Own };
         };
         // The next block, asked of the maker while this one still has room.
-        let room: u64 = self.blocks.iter().filter(|b| b.ty == ty && b.ready <= done).map(Block::largest).max().unwrap_or(0);
+        let room: u64 = self.blocks.iter().flatten().filter(|b| b.ty == ty && b.ready <= done).map(Block::largest).max().unwrap_or(0);
         if spare.is_none() && room < block() / 2 && !self.pending.contains(&ty) {
             if self.maker.is_none() {
                 self.maker = Maker::start(dev);
@@ -335,10 +364,20 @@ impl Arena {
         }
     }
 
-    fn push_block(&mut self, memory: vk::DeviceMemory, ty: u32, ready: u64) {
-        let mut free = BTreeMap::new();
-        free.insert(0, block());
-        self.blocks.push(Block { memory, ty, ready, free, sizes: BTreeMap::from([(block(), 1)]) });
+    fn push_block(&mut self, memory: vk::DeviceMemory, ty: u32, ready: u64) -> usize {
+        self.push_block_at(memory, ty, ready, Instant::now())
+    }
+
+    fn push_block_at(&mut self, memory: vk::DeviceMemory, ty: u32, ready: u64, now: Instant) -> usize {
+        let b = Block { memory, ty, ready, free: BTreeMap::from([(0, block())]), sizes: BTreeMap::from([(block(), 1)]), empty_since: Some(now) };
+        if let Some(slot) = self.blocks.iter().position(Option::is_none) {
+            self.blocks[slot] = Some(b);
+            slot
+        } else {
+            let slot = self.blocks.len();
+            self.blocks.push(Some(b));
+            slot
+        }
     }
 
     fn new_block(&mut self, dev: &ash::Device, ty: u32, ready: u64) -> bool {
@@ -351,9 +390,92 @@ impl Arena {
     }
 
     pub fn free(&mut self, p: Piece) {
-        if let Some(b) = self.blocks.get_mut(p.0) {
+        if let Some(Some(b)) = self.blocks.get_mut(p.0) {
             give_counted(&mut b.free, &mut Some(&mut b.sizes), p.1, p.2);
+            if b.is_empty() {
+                b.empty_since.get_or_insert_with(Instant::now);
+            }
         }
+    }
+
+    /// Partition ready empty blocks into Rule-1 excess blocks (freeable without pressure) and
+    /// Rule-2 aged last-spare candidates `(ty, idx)` that only free under heap pressure.
+    fn empty_candidates(&self, done: u64, now: Instant) -> (Vec<usize>, Vec<(u32, usize)>) {
+        let mut by_ty: BTreeMap<u32, (u64, Vec<(usize, Duration)>)> = BTreeMap::new();
+        for (i, b) in self.blocks.iter().enumerate().filter_map(|(i, b)| b.as_ref().map(|b| (i, b))) {
+            if b.ready > done {
+                continue;
+            }
+            let e = by_ty.entry(b.ty).or_insert((0, Vec::new()));
+            if b.is_empty() {
+                e.1.push((i, now.saturating_duration_since(b.empty_since.unwrap_or(now))));
+            } else {
+                e.0 = e.0.max(b.largest());
+            }
+        }
+        let (mut excess, mut spares) = (Vec::new(), Vec::new());
+        for (ty, (other_largest, mut empties)) in by_ty {
+            if empties.is_empty() {
+                continue;
+            }
+            // Free oldest empty blocks first, keeping the youngest if one warm spare stays.
+            empties.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut remaining = empties.len();
+            let mut last = None;
+            for (idx, age) in empties {
+                if (other_largest >= block() / 2 || remaining > 1) && age >= EMPTY_EXCESS_IDLE {
+                    excess.push(idx);
+                    remaining -= 1;
+                } else {
+                    last = Some((idx, age));
+                }
+            }
+            if remaining == 1
+                && let Some((idx, age)) = last
+                && age >= EMPTY_SPARE_IDLE
+                && self.last_alloc_at.get(&ty).is_none_or(|&t| now.saturating_duration_since(t) >= EMPTY_SPARE_IDLE)
+            {
+                spares.push((ty, idx));
+            }
+        }
+        (excess, spares)
+    }
+
+    /// Whether a throttled pressure probe (`over_line()`) is due for an aged last-spare block.
+    pub fn needs_pressure_check(&self, done: u64, now: Instant) -> bool {
+        if self.last_pressure_check.is_some_and(|at| now.saturating_duration_since(at) < PRESSURE_CHECK_EVERY) {
+            return false;
+        }
+        !self.empty_candidates(done, now).1.is_empty()
+    }
+
+    /// Pure selection of empty block indices to free (Rule 1 without pressure; Rule 2 throttled).
+    fn select_empty_to_free(&mut self, done: u64, now: Instant, mut pressure: impl FnMut(u32) -> bool) -> Vec<usize> {
+        let (mut to_free, spares) = self.empty_candidates(done, now);
+        if !spares.is_empty() && self.last_pressure_check.is_none_or(|at| now.saturating_duration_since(at) >= PRESSURE_CHECK_EVERY) {
+            self.last_pressure_check = Some(now);
+            for (ty, idx) in spares {
+                if pressure(ty) {
+                    to_free.push(idx);
+                }
+            }
+        }
+        to_free
+    }
+
+    /// Frees eligible empty ready blocks back to Vulkan, tombstoning their slots for reuse.
+    pub fn trim_empty(&mut self, dev: &ash::Device, done: u64, now: Instant, pressure: impl FnMut(u32) -> bool) -> usize {
+        let indices = self.select_empty_to_free(done, now, pressure);
+        for &i in &indices {
+            if let Some(b) = self.blocks[i].take() {
+                // SAFETY: `select_empty_to_free` only yields blocks with `b.ready <= done` and
+                // `b.is_empty()`. `Arena::free` is only called from `VulkanBackend::retire` after
+                // the GPU timeline passed every image in the block and `vkDestroyImage` completed,
+                // so no image or GPU submission still references `b.memory`.
+                unsafe { dev.free_memory(b.memory, None) };
+            }
+        }
+        indices.len()
     }
 
     /// Frees the blocks (every image in them must be gone).
@@ -370,13 +492,13 @@ impl Arena {
             }
         }
         self.pending.clear();
-        for b in self.blocks.drain(..) {
+        for b in self.blocks.drain(..).flatten() {
             unsafe { dev.free_memory(b.memory, None) };
         }
     }
 
     pub fn blocks(&self) -> usize {
-        self.blocks.len()
+        self.blocks.iter().filter(|b| b.is_some()).count()
     }
 }
 
@@ -576,6 +698,26 @@ impl crate::VulkanBackend {
             }
         }
     }
+
+    /// Returns idle empty arena blocks to Vulkan (`Arena::trim_empty`), skipping both timeline and
+    /// `over_line()` queries when no eligible block exists.
+    pub(crate) fn trim_empty_arena_blocks(&mut self) {
+        if !self.arena.has_empty() {
+            return;
+        }
+        let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        let now = Instant::now();
+        let over = if self.arena.needs_pressure_check(done, now) { self.over_line() } else { None };
+        let mut vram_mask = 0u32;
+        for i in 0..self.d.mem.memory_type_count.min(32) {
+            if self.device_local(i) {
+                vram_mask |= 1 << i;
+            }
+        }
+        self.arena.trim_empty(&self.d.dev, done, now, |ty| {
+            over.is_some_and(|s| if ty < 32 && (vram_mask >> ty) & 1 != 0 { s.vram_over >= 0 } else { s.gtt_over >= 0 })
+        });
+    }
 }
 
 #[cfg(test)]
@@ -682,5 +824,114 @@ mod tests {
         assert!(a.held_read(0x2000), "still held by the later entry");
         assert_eq!(a.release(7), vec![(0x2000, 7)]);
         assert!(!a.held_read(0x2000));
+    }
+
+    fn alloc_in(a: &mut Arena, idx: usize, size: u64, now: Instant) -> Piece {
+        let b = a.blocks[idx].as_mut().unwrap();
+        let off = take_counted(&mut b.free, &mut Some(&mut b.sizes), size, 256).unwrap();
+        b.empty_since = None;
+        a.last_alloc_at.insert(b.ty, now);
+        (idx, off, size)
+    }
+
+    fn drop_selected(a: &mut Arena, done: u64, now: Instant, pressure: impl FnMut(u32) -> bool) -> Vec<usize> {
+        let ids = a.select_empty_to_free(done, now, pressure);
+        for &i in &ids { a.blocks[i] = None; }
+        ids
+    }
+
+    #[test]
+    fn tombstone_slot_keeps_other_block_indices_valid_and_reuses_slot() {
+        let (t0, mut a) = (Instant::now(), Arena::default());
+        let (s0, s1) = (a.push_block_at(vk::DeviceMemory::null(), 0, 1, t0), a.push_block_at(vk::DeviceMemory::null(), 0, 1, t0));
+        let p1 = alloc_in(&mut a, s1, 64 << 20, t0); // 192 MiB >= 128 MiB free
+        assert_eq!(drop_selected(&mut a, 1, t0 + EMPTY_EXCESS_IDLE, |_| false), vec![s0]);
+        assert_eq!((a.blocks(), a.usage().0), (1, 1));
+        a.free(p1);
+        assert_eq!(a.empty_and_largest(), (1, block()));
+        assert_eq!(a.push_block_at(vk::DeviceMemory::null(), 0, 2, t0 + EMPTY_EXCESS_IDLE), 0);
+        assert_eq!(a.blocks(), 2);
+    }
+
+    #[test]
+    fn fresh_empty_block_is_never_freed_before_ready() {
+        let (t0, mut a) = (Instant::now(), Arena::default());
+        a.push_block_at(vk::DeviceMemory::null(), 0, 10, t0);
+        a.push_block_at(vk::DeviceMemory::null(), 0, 10, t0);
+        assert!(drop_selected(&mut a, 9, t0 + Duration::from_secs(30), |_| true).is_empty());
+        assert_eq!(a.blocks(), 2);
+    }
+
+    #[test]
+    fn excess_empty_blocks_keep_one_spare_when_others_lack_half_block() {
+        let (t0, mut a) = (Instant::now(), Arena::default());
+        let busy = a.push_block_at(vk::DeviceMemory::null(), 0, 1, t0);
+        let p = alloc_in(&mut a, busy, 192 << 20, t0); // 64 MiB < 128 MiB free
+        for _ in 0..3 { a.push_block_at(vk::DeviceMemory::null(), 0, 1, t0); }
+        assert_eq!(drop_selected(&mut a, 1, t0 + EMPTY_EXCESS_IDLE, |_| false).len(), 2);
+        assert_eq!(a.empty_and_largest().0, 1);
+        a.free(p);
+        alloc_in(&mut a, busy, 64 << 20, t0 + EMPTY_EXCESS_IDLE); // 192 MiB >= 128 MiB free
+        assert_eq!(drop_selected(&mut a, 1, t0 + EMPTY_EXCESS_IDLE * 2, |_| false).len(), 1);
+        assert_eq!(a.empty_and_largest().0, 0);
+    }
+
+    #[test]
+    fn last_empty_spare_freed_only_after_idle_under_pressure() {
+        let (t0, mut a) = (Instant::now(), Arena::default());
+        let busy = a.push_block_at(vk::DeviceMemory::null(), 0, 1, t0);
+        alloc_in(&mut a, busy, 200 << 20, t0);
+        let spare = a.push_block_at(vk::DeviceMemory::null(), 0, 1, t0);
+        assert!(drop_selected(&mut a, 1, t0 + Duration::from_secs(4), |_| true).is_empty());
+        assert!(drop_selected(&mut a, 1, t0 + Duration::from_secs(10), |_| false).is_empty());
+        assert_eq!(drop_selected(&mut a, 1, t0 + Duration::from_secs(11), |_| true), vec![spare]);
+        assert_eq!(a.blocks(), 1);
+    }
+
+    #[test]
+    fn per_type_isolation() {
+        let (t0, mut a) = (Instant::now(), Arena::default());
+        let v_busy = a.push_block_at(vk::DeviceMemory::null(), 0, 1, t0);
+        alloc_in(&mut a, v_busy, 200 << 20, t0);
+        a.push_block_at(vk::DeviceMemory::null(), 0, 1, t0);
+        let (g0, g1) = (a.push_block_at(vk::DeviceMemory::null(), 1, 1, t0), a.push_block_at(vk::DeviceMemory::null(), 1, 1, t0));
+        assert_eq!(drop_selected(&mut a, 1, t0 + EMPTY_SPARE_IDLE, |ty| ty == 1), vec![g0, g1]);
+        assert_eq!((a.blocks(), a.empty_and_largest().0), (2, 1));
+    }
+
+    #[test]
+    fn no_maker_sawtooth_during_active_alloc_churn() {
+        let (t0, mut a) = (Instant::now(), Arena::default());
+        let busy = a.push_block_at(vk::DeviceMemory::null(), 0, 1, t0);
+        alloc_in(&mut a, busy, 160 << 20, t0);
+        let spare = a.push_block_at(vk::DeviceMemory::null(), 0, 1, t0);
+        alloc_in(&mut a, busy, 4 << 20, t0 + Duration::from_secs(4));
+        assert!(drop_selected(&mut a, 1, t0 + Duration::from_secs(6), |_| true).is_empty());
+        assert_eq!(drop_selected(&mut a, 1, t0 + Duration::from_secs(9), |_| true), vec![spare]);
+    }
+
+    #[test]
+    fn pressure_probe_skipped_until_candidate_is_aged_and_throttled() {
+        let (t0, mut a, mut probes) = (Instant::now(), Arena::default(), 0usize);
+        let busy = a.push_block_at(vk::DeviceMemory::null(), 0, 1, t0);
+        alloc_in(&mut a, busy, 200 << 20, t0);
+        a.push_block_at(vk::DeviceMemory::null(), 0, 1, t0);
+        for s in [1, 2, 4] {
+            let now = t0 + Duration::from_secs(s);
+            assert!(!a.needs_pressure_check(1, now));
+            assert!(drop_selected(&mut a, 1, now, |_| { probes += 1; false }).is_empty());
+        }
+        assert_eq!(probes, 0);
+        let t5 = t0 + EMPTY_SPARE_IDLE;
+        assert!(a.needs_pressure_check(1, t5) && drop_selected(&mut a, 1, t5, |_| { probes += 1; false }).is_empty());
+        assert_eq!(probes, 1);
+        for ms in [100, 500, 999] {
+            let now = t5 + Duration::from_millis(ms);
+            assert!(!a.needs_pressure_check(1, now) && drop_selected(&mut a, 1, now, |_| { probes += 1; false }).is_empty());
+        }
+        assert_eq!(probes, 1);
+        let t6 = t5 + PRESSURE_CHECK_EVERY;
+        assert!(a.needs_pressure_check(1, t6) && drop_selected(&mut a, 1, t6, |_| { probes += 1; false }).is_empty());
+        assert_eq!(probes, 2);
     }
 }

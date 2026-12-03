@@ -386,6 +386,7 @@ impl VulkanBackend {
         if self.live {
             self.let_go_idle();
             self.source_sweep();
+            self.trim_empty_arena_blocks();
         }
         self.collect_made(Duration::ZERO);
         if self.live {
