@@ -65,16 +65,18 @@ impl VulkanBackend {
 
     /// How far the card's memory and the PC's (GTT) stand from their lines, in bytes (negative:
     /// under), and both budgets: the D3D12 path's `room`. In use counts the render-target
-    /// reserve (3 GiB less the render targets' bytes, `targets_room_kept`) and, on both lines, not the
-    /// free space in the image arena's blocks of that heap (`past_line`). The VRAM line leaves a quarter of the budget or 4 GiB free
-    /// (74 % of a 16 GB card), the GTT line a tenth or 2 GiB, whichever is more. GTT has a line too: with
+    /// reserve (3 GiB less the render targets' bytes, capped to a quarter of a small budget) and, on
+    /// both lines, not the free space in the image arena's blocks of that heap (`past_line`). The VRAM
+    /// line leaves a quarter of the budget or 4 GiB free on 12 GiB and up (74 % of a 16 GB card), or
+    /// a fifth or 1.25 GiB below 12 GiB; the GTT line a tenth or 2 GiB, whichever is more. GTT has a line too: with
     /// every kind forced to GTT (`UMEM_PLACE=gtt`, before placement by attribute) the title's memory was GTT (about 11.7 of the stock TTM limit's 16 GB) and
     /// command submission fails past it. `None`: no budget known.
     pub(crate) fn over_line(&self) -> Option<RoomSample> {
         let tm = self.tm.as_ref()?;
-        // VRAM keeps a quarter of the budget or 4 GiB free (was a tenth or 2 GiB, as GTT still does): at 14.0 of
-        // 16.3 GB the compositor could no longer pin its framebuffer (kernel -ENOMEM) and the desktop froze
-        // (manual-prison-2320, 2026-11-28). Interim until the line covers all our VRAM (queue row 5, vram-2).
+        // VRAM keeps a quarter of the budget or 4 GiB free on 12 GiB and up (was a tenth or 2 GiB, as GTT
+        // still does): at 14.0 of 16.3 GB the compositor could no longer pin its framebuffer (kernel -ENOMEM)
+        // and the desktop froze (manual-prison-2320, 2026-11-28). Below 12 GiB a fifth or 1.25 GiB keeps an
+        // 8 GB card usable; the full 4 GiB floor would leave it under half its budget.
         let v = tm.m.budget(umem::Kind::Vram);
         let g = gtt_budget(tm);
         if v.heap_budget == 0 {
@@ -92,7 +94,7 @@ impl VulkanBackend {
                 b
             }
         };
-        let kept = (3u64 << 30).saturating_sub(targets);
+        let kept = vramline::target_reserve(v.heap_budget).saturating_sub(targets);
         // Each line takes the free bytes of its own heap's blocks: GTT blocks hold the textures spilled there
         // (srclife.rs), and their free space cannot take a texture made in VRAM, nor the card's a spilled one.
         let vram_free = self.arena.free_where(|ty| self.device_local(ty));
