@@ -84,6 +84,7 @@ fn main() {
         return;
     }
     // vkback's host settings (one definition, shared with the PE side's translation).
+    // Also sets host_native_fp16(rdna) so VICTORY_NATIVE_FP16=1 lowers SM 6.2 half ops on RDNA/RADV.
     emit::set_vkback_host(lanes, rdna);
     // Pixel programs whose DB_SHADER_CONTROL has DEPTH_BEFORE_SHADER get the early depth-stencil
     // test, as the console runs them (victory-shader `early_depth`, port of trustno1 41b4a056). Was
