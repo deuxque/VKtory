@@ -26,6 +26,9 @@
 //!   with an effect stands between them (another thread's unsynchronised
 //!   store may fall between any two reads or before both: the title's code
 //!   cannot tell which).
+//! - [`DOM_LOADS`]: extends this to raw SRV loads across dominated blocks
+//!   when every path from the first load is free of global buffer writes and
+//!   UAV barriers.
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -60,14 +63,16 @@ pub const FIRST: u32 = 32;
 /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
+/// Reuse raw SRV loads across blocks dominated by the original load while
+/// every path preserves global buffer memory (`VICTORY_SHADER_OPT=191`).
+pub const DOM_LOADS: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=127` asks
-/// for it).
-pub const DEFAULT: u32 = ALL & !WIDE;
+/// The passes that run when nothing says which (`63`). [`WIDE`] (`127`) and
+/// [`DOM_LOADS`] (`191`) are opt-in via `VICTORY_SHADER_OPT`.
+pub const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS);
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -92,6 +97,7 @@ pub(crate) struct Usage {
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
+    BufferRead(usize, u32, Vec<V>),
     Bin(u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
@@ -229,7 +235,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -750,14 +756,112 @@ impl Module {
         })
     }
 
-    /// [`FOLD`], [`REUSE`], [`FACTS`] and [`LOADS`]: one walk over the
-    /// dominator tree. Returns whether anything changed.
+    /// Whether instruction `i` can modify or synchronize global buffer memory
+    /// (potentially aliasing a `RawBuffer` SRV): buffer UAV stores/atomics and
+    /// UAV barriers (`dx.op.barrier` bits 1/2). Local/LDS stores, outputs,
+    /// `textureStore`, and group/TGSM-only barriers cannot modify a raw SRV.
+    fn is_global_buffer_write(&self, effects: &[Effect], i: u32) -> bool {
+        if self.class(effects, i) != Effect::Writes {
+            return false;
+        }
+        match &self.insts[i as usize].op {
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                if short.starts_with("storeOutput")
+                    || short.starts_with("storePatchConstant")
+                    || short.starts_with("storeVertexOutput")
+                    || short.starts_with("storePrimitiveOutput")
+                    || short.starts_with("setMeshOutputCounts")
+                    || short.starts_with("emitStream")
+                    || short.starts_with("cutStream")
+                    || short.starts_with("discard")
+                    || short.starts_with("textureStore")
+                {
+                    return false;
+                }
+                if short == "barrier" {
+                    // DXIL barrier mode: bit 1 = UAV_FENCE_GLOBAL, bit 2 = UAV_FENCE_THREAD_GROUP;
+                    // bit 0 = SYNC_THREAD_GROUP, bit 3 = TGSM_FENCE.
+                    return args.get(1).and_then(|v| self.int_k(*v)).is_none_or(|(_, m)| m & 6 != 0);
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Global-buffer-only memory regions for read-only `RawBuffer` SRVs (`kind 11`).
+    /// When the shader performs no global buffer writes at all, returns all zeros.
+    fn srv_memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let any_global = tree.order.iter().any(|&b| {
+            self.blocks[b]
+                .body
+                .iter()
+                .any(|&i| self.is_global_buffer_write(effects, i))
+        });
+        if !any_global {
+            return vec![0; n];
+        }
+        let mut entry: Vec<_> = (0..n).collect();
+        let mut exit = vec![None; n];
+        for &b in &tree.order {
+            if let Some((&p, rest)) = tree.preds[b].split_first()
+                && let Some(region) = exit[p]
+                && rest.iter().all(|&p| exit[p] == Some(region))
+            {
+                entry[b] = region;
+            }
+            exit[b] = Some(
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .rev()
+                    .find(|&&i| self.is_global_buffer_write(effects, i))
+                    .map_or(entry[b], |&i| n + i as usize),
+            );
+        }
+        entry
+    }
+
+    fn raw_srv_key(&self, i: u32, region: usize) -> Option<Key> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if !self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.") {
+            return None;
+        }
+        let V::Inst(handle) = *args.get(1)? else {
+            return None;
+        };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+            return None;
+        };
+        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+            return None;
+        }
+        let V::Const(props) = *a.get(2)? else {
+            return None;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return None;
+        };
+        // RawBuffer SRV (kind 11), no UAV/coherent/ROV flags.
+        (self.int_k(V::Const(*words.first()?)) == Some((32, 11)))
+            .then(|| Key::BufferRead(region, *f, args.clone()))
+    }
+
+    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`DOM_LOADS`]: one walk
+    /// over the dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
+        let regions = (passes & DOM_LOADS != 0).then(|| self.srv_memory_regions(&tree, &effects));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -840,6 +944,7 @@ impl Module {
                 Some(false) => no,
                 None => v,
             };
+            let mut region = regions.as_ref().map_or(0, |r| r[b]);
             read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
@@ -895,10 +1000,14 @@ impl Module {
                     continue;
                 }
                 let class = self.class(&effects, i);
-                if passes & REUSE != 0
-                    && class == Effect::Pure
-                    && let Some(key) = self.key(i)
-                {
+                let across = if passes & REUSE != 0 && class == Effect::Pure {
+                    self.key(i)
+                } else if regions.is_some() && class == Effect::Reads {
+                    self.raw_srv_key(i, region)
+                } else {
+                    None
+                };
+                if let Some(key) = across {
                     if let Some(&first) = known.get(&key) {
                         repl[i as usize] = Some(first);
                         changed = true;
@@ -921,6 +1030,9 @@ impl Module {
                     read.insert(key, V::Inst(i));
                 }
                 if class == Effect::Writes {
+                    if self.is_global_buffer_write(&effects, i) {
+                        region = self.blocks.len() + i as usize;
+                    }
                     read.clear();
                 }
                 kept.push(i);
@@ -2333,5 +2445,125 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    fn raw_srv_fixture(
+        sink_name: &str,
+        intervening: impl FnOnce(&mut Module, usize, Ty, V),
+    ) -> (Module, usize, V, V) {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let entry_ty = m.func_ty(void, vec![]);
+        m.ptr(entry_ty);
+        m.function("main", entry_ty, None, true);
+        let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+        m.ptr(ann_ty);
+        let annotate = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let load_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(load_ty);
+        let raw_load = m.function("dx.op.rawBufferLoad.i32", load_ty, Some(Attr::ReadOnly), false);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function(sink_name, sink_ty, Some(Attr::NoUnwind), false);
+
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let zero = m.i32(0);
+        let op_ann = m.i32(216);
+        let op_load = m.i32(139);
+        let k11 = m.i32(11);
+        let raw_srv_props = m.aggregate(props_ty, &[k11, zero]);
+        let handle = m.call(b0, annotate, vec![op_ann, zero, raw_srv_props]);
+        let first = m.call(b0, raw_load, vec![op_load, handle, zero]);
+        intervening(&mut m, b0, void, handle);
+        m.terminate(b0, Term::Br(b1));
+        let second = m.call(b1, raw_load, vec![op_load, handle, zero]);
+        m.call(b1, sink, vec![first, second]);
+        m.terminate(b1, Term::Ret);
+        (m, b1, first, second)
+    }
+
+    fn sink_args(m: &Module, b: usize, sink_name: &str) -> Vec<Vec<V>> {
+        m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&i| match &m.insts[i as usize].op {
+                Op::Call(g, args) if m.funcs[*g as usize].name == sink_name => Some(args.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dom_loads_cses_raw_srv_across_dominated_blocks() {
+        // Fast path (!any_global): no global buffer writes anywhere in shader.
+        let (mut m, b1, first, _) = raw_srv_fixture("dx.op.storeOutput.i32", |_, _, _, _| {});
+        m.optimise(REUSE | LOADS | DOM_LOADS | DEAD);
+        assert_eq!(sink_args(&m, b1, "dx.op.storeOutput.i32"), [vec![first, first]]);
+
+        // Region-walk path (any_global = true because b1 ends with bufferStore after second load).
+        let (mut m, b1, first, _) = raw_srv_fixture("dx.op.bufferStore.i32", |_, _, _, _| {});
+        m.optimise(REUSE | LOADS | DOM_LOADS | DEAD);
+        assert_eq!(stores(&m, b1), [vec![first, first]]);
+    }
+
+    #[test]
+    fn dom_loads_invalidated_by_global_uav_store_and_global_barrier() {
+        // Intervening rawBufferStore must invalidate SRV CSE.
+        let (mut m, b1, first, second) =
+            raw_srv_fixture("dx.op.storeOutput.i32", |m, b0, void, handle| {
+                let i32t = m.int(32);
+                let fty = m.func_ty(void, vec![i32t, i32t]);
+                m.ptr(fty);
+                let f = m.function("dx.op.rawBufferStore.i32", fty, Some(Attr::NoUnwind), false);
+                let op = m.i32(140);
+                m.call(b0, f, vec![op, handle]);
+            });
+        m.optimise(REUSE | LOADS | DOM_LOADS | DEAD);
+        assert_eq!(sink_args(&m, b1, "dx.op.storeOutput.i32"), [vec![first, second]]);
+
+        // Intervening global UAV barrier (mode bit 1 = 2) must invalidate SRV CSE.
+        let (mut m, b1, first, second) =
+            raw_srv_fixture("dx.op.storeOutput.i32", |m, b0, void, _| {
+                let i32t = m.int(32);
+                let fty = m.func_ty(void, vec![i32t, i32t]);
+                m.ptr(fty);
+                let f = m.function("dx.op.barrier", fty, Some(Attr::NoUnwind), false);
+                let (op, mode) = (m.i32(80), m.i32(2));
+                m.call(b0, f, vec![op, mode]);
+            });
+        m.optimise(REUSE | LOADS | DOM_LOADS | DEAD);
+        assert_eq!(sink_args(&m, b1, "dx.op.storeOutput.i32"), [vec![first, second]]);
+    }
+
+    #[test]
+    fn dom_loads_survives_texture_store_and_group_only_barrier() {
+        // Intervening textureStore cannot alias a RawBuffer SRV (tested with any_global = true too).
+        let (mut m, b1, first, _) =
+            raw_srv_fixture("dx.op.bufferStore.i32", |m, b0, void, handle| {
+                let i32t = m.int(32);
+                let fty = m.func_ty(void, vec![i32t, i32t]);
+                m.ptr(fty);
+                let f = m.function("dx.op.textureStore.f32", fty, Some(Attr::NoUnwind), false);
+                let op = m.i32(67);
+                m.call(b0, f, vec![op, handle]);
+            });
+        m.optimise(REUSE | LOADS | DOM_LOADS | DEAD);
+        assert_eq!(stores(&m, b1), [vec![first, first]]);
+
+        // Intervening group+TGSM-only barrier (mode 1 | 8 = 9, no UAV fence bits 2|4) preserves SRV CSE.
+        let (mut m, b1, first, _) =
+            raw_srv_fixture("dx.op.bufferStore.i32", |m, b0, void, _| {
+                let i32t = m.int(32);
+                let fty = m.func_ty(void, vec![i32t, i32t]);
+                m.ptr(fty);
+                let f = m.function("dx.op.barrier", fty, Some(Attr::NoUnwind), false);
+                let (op, mode) = (m.i32(80), m.i32(9));
+                m.call(b0, f, vec![op, mode]);
+            });
+        m.optimise(REUSE | LOADS | DOM_LOADS | DEAD);
+        assert_eq!(stores(&m, b1), [vec![first, first]]);
     }
 }
