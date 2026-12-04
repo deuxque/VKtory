@@ -130,11 +130,71 @@ fn encodings_are_what_they_say() {
 #[test]
 fn a_run_shares_its_first_loads_view() {
     let on = lowered(&node());
-    // One view for the run, and one for each later load's lanes off the first's slice.
+    // One view for the run; contiguous 16, 20, 24..32 coalesce into a single dwordx4 load.
     assert_eq!(on.memory_shared, 2);
-    assert_eq!(on.memory_lookups, 3);
+    assert_eq!(on.memory_lookups, 1);
+    assert_eq!(on.raw_buffer_loads, 1);
     // Every view through the read-only binding: the program does not store by address.
-    assert_eq!(on.memory_read_handles, 3);
+    assert_eq!(on.memory_read_handles, 1);
+}
+
+#[test]
+fn contiguous_scalar_loads_coalesce_into_dwordx4_and_dwordx3() {
+    // 7 contiguous scalar loads (+76..+100) coalesce into 2 fast-path loads (dwordx4 + dwordx3)
+    // plus 1 cross-slice fixup load for the second chunk (3 rawBufferLoads total vs 13 uncoalesced).
+    let body = [
+        load(1, 3, 1, 76),
+        load(1, 4, 1, 80),
+        load(1, 5, 1, 84),
+        load(1, 6, 1, 88),
+        load(1, 7, 1, 92),
+        load(1, 8, 1, 96),
+        load(1, 9, 1, 100),
+    ]
+    .concat();
+    let on = lowered(&body);
+    assert_eq!(on.memory_shared, 6);
+    assert_eq!(on.raw_buffer_loads, 3);
+    // 1 lookup for the first chunk (+76, 4) + 1 cross-slice fixup lookup for the second (+92, 3).
+    assert_eq!(on.memory_lookups, 2);
+}
+
+#[test]
+fn non_contiguous_loads_do_not_overread_gaps() {
+    // Gap at +20..+64 must stay split into 2 fast-path loads + 1 fixup load (never merged across the hole).
+    let body = [load(1, 3, 1, 16), load(2, 4, 1, 64)].concat();
+    let on = lowered(&body);
+    assert_eq!(on.memory_shared, 1);
+    assert_eq!(on.raw_buffer_loads, 3);
+    assert_eq!(on.memory_lookups, 2);
+}
+
+#[test]
+fn guarded_flat_load_moves_memory_lookup_out_of_entry_block() {
+    // Single guarded global_load_dword under v_cmpx_ne_u32 exec_lo, 0, v0.
+    let mut body = vec![
+        0xBE94_037E, // s_mov_b32 s20, exec_lo
+        0x7DAA_0080, // v_cmpx_ne_u32 exec_lo, 0, v0
+    ];
+    body.extend(load(1, 3, 1, 16));
+    body.push(0xBEFE_0314); // s_mov_b32 exec_lo, s20
+    let single = lowered(&body);
+    assert_eq!(single.memory_lookups, 1);
+    // Only the UAV table handle (s[12:15]) is created in entry block 0; flat memory lookup is guarded.
+    assert_eq!(single.entry_heap_handles, 1);
+
+    // Guarded coalesced run under the same EXEC mask.
+    let mut run_body = vec![
+        0xBE94_037E, // s_mov_b32 s20, exec_lo
+        0x7DAA_0080, // v_cmpx_ne_u32 exec_lo, 0, v0
+    ];
+    run_body.extend(node());
+    run_body.push(0xBEFE_0314); // s_mov_b32 exec_lo, s20
+    let run = lowered(&run_body);
+    assert_eq!(run.memory_shared, 2);
+    assert_eq!(run.memory_lookups, 1);
+    assert_eq!(run.raw_buffer_loads, 1);
+    assert_eq!(run.entry_heap_handles, 1);
 }
 
 #[test]

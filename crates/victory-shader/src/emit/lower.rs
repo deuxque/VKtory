@@ -3053,7 +3053,8 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
+            let gate = self.begin_guarded(guard);
+            let (h, byte) = self.memory(lo, hi, None, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -3064,10 +3065,15 @@ impl<'a> Lower<'a> {
                 139,
                 &[h, byte, iu, mask, align],
             );
+            let zero = self.s.m.i32(0);
+            let mut pairs = Vec::with_capacity(usize::from(n));
             for k in 0..n {
                 let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
-                self.write(inst, Reg::V(reg + k), x, guard);
+                pairs.push((self.as_int(x), zero));
+            }
+            let vals = self.end_guarded(gate, &pairs);
+            for (k, x) in vals.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
         }
