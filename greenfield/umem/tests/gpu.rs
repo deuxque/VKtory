@@ -430,3 +430,17 @@ fn gpu_only_pool_view_has_no_cpu_mapping_and_reads_through_backing() {
     h.mem.unview(gpu, 64 * KIB).unwrap();
     h.mem.destroy_pool(pool).unwrap();
 }
+
+/// On RADV the chunks are plain memory mapped through the driver's DRM fd (chunk.rs); the export is
+/// only the fallback (forced with UMEM_CHUNK_EXPORT=1). Elsewhere either is valid.
+#[test]
+fn radv_chunks_are_not_exported() {
+    let h = harness(small_cfg());
+    let mut drv = ash::vk::PhysicalDeviceDriverProperties::default();
+    let mut p2 = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut drv);
+    unsafe { h.mem.instance().get_physical_device_properties2(h.mem.physical_device(), &mut p2) };
+    let forced = std::env::var("UMEM_CHUNK_EXPORT").is_ok_and(|v| v.trim() == "1");
+    if drv.driver_id == ash::vk::DriverId::MESA_RADV {
+        assert_eq!(h.mem.chunk_handle().is_empty(), !forced, "RADV: plain chunks unless UMEM_CHUNK_EXPORT=1");
+    }
+}

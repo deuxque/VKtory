@@ -65,6 +65,70 @@ fn pair_line(p: &HashMap<(usize, usize), u64>, parts: &[(&str, &dyn Fn(usize, us
     s
 }
 
+/// Alignment checked for an in-place optimal target in the census (64 KiB, RADV's 2D tile alignment).
+const IN_PLACE_ALIGN: u64 = 64 << 10;
+
+/// Why a GPU-written target did not fit in place in the census (`in_place_fit`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum NoFit {
+    /// No umem memory mapped at the target's title address.
+    NoMemory,
+    /// RADV's memory requirement exceeds the title's data-plane size (or console layout unknown).
+    Size,
+    /// The contiguous single-chunk run at the address is shorter than RADV's memory requirement.
+    Run,
+    /// The chunk offset is not 64 KiB-aligned.
+    Align,
+}
+
+/// Whether target `t` at `address` fits in place: `mem` gives `(chunk_offset, run_bytes)` from
+/// `umem::Memory::memory_of`.
+fn in_place_fit(t: &Target, address: u64, mem: &impl Fn(u64) -> Option<(u64, u64)>) -> Result<(), NoFit> {
+    let (off, run) = mem(address).ok_or(NoFit::NoMemory)?;
+    if t.title.is_none_or(|s| t.ours > s) {
+        return Err(NoFit::Size);
+    }
+    if run < t.ours {
+        return Err(NoFit::Run);
+    }
+    if off % IN_PLACE_ALIGN != 0 {
+        return Err(NoFit::Align);
+    }
+    Ok(())
+}
+
+/// The census's in-place part: what fits, colour and depth apart, and why the others do not (rtinplace stage 0).
+fn fit_line(all: &[Target], ranges: &[(usize, u64, u64)], mem: impl Fn(u64) -> Option<(u64, u64)>) -> String {
+    let mut fit = [(0u32, 0u64); 2];
+    let mut no: HashMap<(NoFit, bool), (u32, u64)> = HashMap::default();
+    let mut size_only = (0u32, 0u64);
+    for &(k, a, _) in ranges {
+        let t = &all[k];
+        let depth = t.desc.flags & 2 != 0;
+        match in_place_fit(t, a, &mem) {
+            Ok(()) => {
+                fit[depth as usize].0 += 1;
+                fit[depth as usize].1 += t.ours;
+            }
+            Err(e) => {
+                let n = no.entry((e, depth)).or_default();
+                n.0 += 1;
+                n.1 += t.ours;
+                if e == NoFit::Size && mem(a).is_some_and(|(off, run)| run >= t.ours && off % IN_PLACE_ALIGN == 0) {
+                    size_only.0 += 1;
+                    size_only.1 += t.ours;
+                }
+            }
+        }
+    }
+    let mut s = format!("in place: fit colour {} ({} MB) depth {} ({} MB); not", fit[0].0, mb(fit[0].1), fit[1].0, mb(fit[1].1));
+    for e in [NoFit::NoMemory, NoFit::Size, NoFit::Run, NoFit::Align] {
+        let (c, d) = (no.get(&(e, false)).copied().unwrap_or_default(), no.get(&(e, true)).copied().unwrap_or_default());
+        s += &format!(" {e:?} colour {} ({} MB) depth {} ({} MB),", c.0, mb(c.1), d.0, mb(d.1));
+    }
+    s + &format!(" size alone {} ({} MB)", size_only.0, mb(size_only.1))
+}
+
 impl VulkanBackend {
     /// Pairs of GPU-written textures with the same description over one physical page at different title
     /// addresses, and their shared MB. The stats line shows these too (the census needs UMEM_MEMREPORT).
@@ -156,9 +220,10 @@ impl VulkanBackend {
                 ("same description at different title addresses", &|a, b| same_desc(a, b) && all[a].address != all[b].address),
                 ("both targets in the same frame", &same_frame),
             ]);
+            let fit_line = fit_line(&all, &ranges, |a| t.m.memory_of(a as usize).map(|(_, off, run, _)| (off, run)));
             let k = |v: [u64; 3]| format!("VRAM {} GTT {} GTT-WC {}", mb(v[0]), mb(v[1]), mb(v[2]));
             format!(
-                "; under them: title addresses {} MB, committed {} (not committed {} MB), backed {}; sharing device memory: {mem_line}",
+                "; under them: title addresses {} MB, committed {} (not committed {} MB), backed {}; sharing device memory: {mem_line}; {fit_line}",
                 mb(union_len(&flat)),
                 k(u.committed),
                 mb(union_len(&flat).saturating_sub(committed)),
@@ -192,6 +257,19 @@ mod tests {
         assert_eq!(p.len(), 3);
         assert_eq!((p[&(0, 1)], p[&(0, 2)], p[&(0, 3)]), (20, 20, 10));
         assert_eq!(union_len(&[(0, 100), (10, 20), (100, 50)]), 150);
+    }
+
+    #[test]
+    fn in_place_checks_size_then_run_then_alignment() {
+        use super::{in_place_fit, NoFit, Target};
+        let t = |title: Option<u64>| Target { address: Some(0x10000), title, ours: 0x20000, estimate: 0, desc: crate::ResourceDesc { dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array: 1, mips: 1, format: 10, samples: 1, quality: 0, layout: 0, flags: 1 }, bound: None };
+        let mem = |off: u64, run: u64| move |_a: u64| Some((off, run));
+        assert_eq!(in_place_fit(&t(Some(0x20000)), 0x10000, &mem(0x30000, 0x20000)), Ok(()));
+        assert_eq!(in_place_fit(&t(Some(0x1ffff)), 0x10000, &mem(0x30000, 0x20000)), Err(NoFit::Size));
+        assert_eq!(in_place_fit(&t(None), 0x10000, &mem(0x30000, 0x20000)), Err(NoFit::Size));
+        assert_eq!(in_place_fit(&t(Some(0x20000)), 0x10000, &mem(0x30000, 0x1ffff)), Err(NoFit::Run));
+        assert_eq!(in_place_fit(&t(Some(0x20000)), 0x10000, &mem(0x31000, 0x20000)), Err(NoFit::Align));
+        assert_eq!(in_place_fit(&t(Some(0x20000)), 0x10000, &|_| None), Err(NoFit::NoMemory));
     }
 
     #[test]
