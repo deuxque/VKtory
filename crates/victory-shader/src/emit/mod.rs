@@ -82,6 +82,7 @@
 
 mod bitcode;
 mod container;
+mod fp16;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
@@ -131,7 +132,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_vkback_host, VKBACK_HEAP_SLOTS, VKBACK_HOST, VKBACK_RAW_VIEWS};
+pub use lower::{
+    host_native_fp16, host_settings, set_host_max_wave, set_host_native_fp16, set_host_rdna,
+    set_vkback_host, VKBACK_HEAP_SLOTS, VKBACK_HOST, VKBACK_RAW_VIEWS,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     FLAT_PAST, FLAT_PAST_ENTRIES, FLAT_PAST_TABLE, FLAT_SLICE_BITS, FLAT_VIEW_BYTES, FLAT_VIEWS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT,
@@ -378,6 +382,27 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
     parsed.map_or(unset, |n| n & all)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`native_fp16`], for its thread only.
+    pub(super) static NATIVE_FP16_FOR_TESTS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether to emit SM 6.2 native 16-bit `half` DXIL operations for scalar and
+/// packed (`v_pk_*_f16`) instructions (`VICTORY_NATIVE_FP16=1`, default off).
+/// Owner: feat/shader-fp16-cse. Reason: A/B measurement on RDNA2/RADV.
+/// Removal: flip default or drop after whole-store and on-card verification.
+pub fn native_fp16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = NATIVE_FP16_FOR_TESTS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_FP16").is_some_and(|v| v == "1"))
+        && lower::host_native_fp16()
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
@@ -409,6 +434,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
     out.push(u8::from(early_depth()));
+    out.push(u8::from(native_fp16()));
     out
 }
 
@@ -1238,7 +1264,8 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
+        assert_eq!(parse_shader_opt(Some("191")), usual | super::bitcode::opt::DOM_LOADS);
+        assert_eq!(parse_shader_opt(Some("255")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
@@ -1256,6 +1283,12 @@ mod tests {
         assert_eq!(base, set(false));
         assert_ne!(set(true), base, "early depth is not in the fingerprint");
         EARLY_DEPTH_FOR_TESTS.with(|c| c.set(None));
+        NATIVE_FP16_FOR_TESTS.with(|c| c.set(Some(false)));
+        let fp16_off = translation_fingerprint();
+        NATIVE_FP16_FOR_TESTS.with(|c| c.set(Some(true)));
+        let fp16_on = translation_fingerprint();
+        NATIVE_FP16_FOR_TESTS.with(|c| c.set(None));
+        assert_ne!(fp16_off, fp16_on, "native fp16 is not in the fingerprint");
     }
 
     #[test]

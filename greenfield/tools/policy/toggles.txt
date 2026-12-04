@@ -46,6 +46,7 @@ VICTORY_GROUP_SYNC debug
 VICTORY_HOST_MAX_WAVE test
 VICTORY_HOST_RDNA test
 VICTORY_LOG debug
+VICTORY_NATIVE_FP16 ab SM 6.2 native 16-bit half lowering and packed-half register cache (emit/mod.rs, emit/fp16.rs)
 VICTORY_PAIRS test
 VICTORY_PATCH_CLZERO debug
 VICTORY_PATCH_WAITS debug

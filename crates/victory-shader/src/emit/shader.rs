@@ -125,9 +125,13 @@ pub(crate) mod flags {
     /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
     pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    /// Minimum-precision (`half`/`i16`) types present (`m_bLowPrecisionPresent`).
+    pub const MIN_PRECISION: u64 = 1 << 5;
     pub const DOUBLES: u64 = 1 << 2;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
+    /// Native 16-bit floating-point/integer operations (SM 6.2+, `SFI0` bit 18).
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     /// Unordered views in a vertex, geometry or mesh program.
     pub const UAVS_EVERY_STAGE: u64 = 1 << 16;
     pub const ROVS: u64 = 1 << 18;
@@ -277,6 +281,17 @@ pub(crate) struct Shader {
 }
 
 impl Shader {
+    /// Returns the native SM 6.2 `half` type and sets `MIN_PRECISION | NATIVE_LOW_PRECISION`.
+    pub fn f16_ty(&mut self) -> Ty {
+        self.flags |= flags::MIN_PRECISION | flags::NATIVE_LOW_PRECISION;
+        self.m.half()
+    }
+
+    /// Returns the `i16` type (for `half <-> i16` bitcasts).
+    pub fn i16_ty(&mut self) -> Ty {
+        self.m.int(16)
+    }
+
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
         let void = m.void();
@@ -610,6 +625,7 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::MIN_PRECISION | flags::NATIVE_LOW_PRECISION, used.low_precision),
             ] {
                 if !used {
                     self.flags &= !flag;
@@ -962,6 +978,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
