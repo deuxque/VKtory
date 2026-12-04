@@ -1318,4 +1318,32 @@ mod tests {
             );
         }
     }
+
+    impl Module {
+        pub(crate) fn max_block_phis(&self) -> usize {
+            self.blocks.iter().map(|b| b.phis.len()).max().unwrap_or(0)
+        }
+
+        pub(crate) fn call_count(&self, prefix: &str) -> usize {
+            self.blocks
+                .iter()
+                .flat_map(|b| &b.body)
+                .filter(|&&i| match &self.insts[i as usize].op {
+                    Op::Call(f, _) => self.funcs[*f as usize].name.starts_with(prefix),
+                    _ => false,
+                })
+                .count()
+        }
+
+        pub(crate) fn block_call_count(&self, block: usize, prefix: &str) -> usize {
+            self.blocks[block]
+                .body
+                .iter()
+                .filter(|&&i| match &self.insts[i as usize].op {
+                    Op::Call(f, _) => self.funcs[*f as usize].name.starts_with(prefix),
+                    _ => false,
+                })
+                .count()
+        }
+    }
 }

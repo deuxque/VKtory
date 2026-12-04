@@ -16,16 +16,16 @@
 //!
 //! ```text
 //! kind = pointer & 7
-//! box (4, 5):  4 child pointers; 24 box floats (kind 5) or 24 halves widened (kind 4);
-//!              four slab tests; the sorting network
-//! triangle (0-3): the id dword, three vertices at the bytes it names; the watertight test
-//! other (6, 7): all ones, the node not read (bvh::USER_NODE: the hardware's answer for
-//!              the "user nodes" a program walks itself)
+//! kind < 6:    one view for the node; load bytes 0..63 (16 dwords, align 16) once
+//!   box (4, 5):  test boxes one at a time (`bvh_test_box`): kind 5 consumes boxes 0..1
+//!                before loading the second 64 bytes; kind 4 unpacks 6 halves at a time;
+//!                4-8 PHIs at join; sorting network
+//!   triangle (0-3): id from dword 15, three vertices selected in registers; watertight test
+//! other (6, 7): all ones (`bvh::USER_NODE`), no view lookup or node read
 //! ```
 //!
-//! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
-//! box node, 16 for a 16-bit one, 16 (the whole 64 bytes) for a triangle, in
-//! one run of loads (`docs/learnings/bvh-node-read.md`).
+//! All lanes with `kind < 6` coalesce their first 64-byte node fetch before
+//! diverging on box vs triangle (`docs/learnings/bvh-node-read.md`).
 
 use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
@@ -136,7 +136,7 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
-        let at = match nodes {
+        let resource_node = match nodes {
             BvhNodes::Resource => {
                 let src = self
                     .descriptors
@@ -148,8 +148,11 @@ impl<'a> Lower<'a> {
                 let (kind_bits, k3) = (self.s.m.i32(!7), self.s.m.i32(3));
                 let byte = self.s.m.bin(c, Bin::And, pointer, kind_bits);
                 let byte = self.s.m.bin(c, Bin::Shl, byte, k3);
-                NodeAt::Buffer { handle, byte }
+                Some(NodeAt::Buffer { handle, byte })
             }
+            BvhNodes::Memory { .. } => None,
+        };
+        let memory_words = match nodes {
             BvhNodes::Memory { .. } => {
                 let Operand::Scalar { code, .. } = *rsrc else {
                     return Err("a ray-tracing structure descriptor not in SGPRs");
@@ -161,11 +164,30 @@ impl<'a> Lower<'a> {
                         .ok_or("an unread operand")?;
                     *w = self.i32_of(v)?;
                 }
+                Some(words)
+            }
+            BvhNodes::Resource => None,
+        };
+        let zero = self.s.m.i32(0);
+        let gate = self.begin_guarded(guard);
+        let head = self.cur;
+        let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
+        let kind = self.s.m.bin(head, Bin::And, pointer, k7);
+        let valid = self.s.m.cmp(head, pred::IULT, kind, k6);
+        let (valid_block, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s
+            .m
+            .terminate(head, Term::CondBr(valid, valid_block, join));
+        self.cur = valid_block;
+        // View lookup runs inside both the lane guard and `kind < 6`, so
+        // inactive lanes and kind 6/7 user-node lanes never touch title memory
+        // or widen the non-uniform 2 GiB slice waterfall with stale pointers.
+        let at = match (resource_node, memory_words) {
+            (Some(node), None) => node,
+            (None, Some(words)) => {
                 let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
-                // One view for the node, before the branches: a node is
-                // 64 bytes on 64, so its first half lies in one slice
-                // whatever its kind.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, guard);
+                // Every lane in `valid_block` runs the instruction (`guard: None`).
+                let (handle, byte, mapped) = self.bvh_memory(low, high, None);
                 NodeAt::Memory {
                     handle,
                     byte,
@@ -174,38 +196,31 @@ impl<'a> Lower<'a> {
                     mapped,
                 }
             }
+            _ => unreachable!(),
         };
-        let zero = self.s.m.i32(0);
-        let gate = self.begin_guarded(guard);
-        let head = self.cur;
-        let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
-        let kind = self.s.m.bin(head, Bin::And, pointer, k7);
-        let pair = self.s.m.bin(head, Bin::And, pointer, k6);
-        let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
-        let is_triangle = self.s.m.cmp(head, pred::IULT, kind, k4);
-        let (box_block, leaf_block) = (self.s.m.new_block(), self.s.m.new_block());
-        let (triangle_block, join) = (self.s.m.new_block(), self.s.m.new_block());
+        // Both box nodes (kinds 4, 5) and triangle nodes (kinds 0..=3) consume
+        // bytes 0..63 (one 64-byte cache line): load all 16 dwords once before
+        // diverging on `is_box` so mixed box+triangle waves coalesce their fetch.
+        let first_all = self.bvh_node_words(at, None, 0, 16);
+        let branch_block = self.cur;
+        let is_box = self.s.m.cmp(branch_block, pred::IUGE, kind, k4);
+        let (box_block, triangle_block) = (self.s.m.new_block(), self.s.m.new_block());
         self.s
             .m
-            .terminate(head, Term::CondBr(is_box, box_block, leaf_block));
-        self.s
-            .m
-            .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
+            .terminate(branch_block, Term::CondBr(is_box, box_block, triangle_block));
         self.cur = box_block;
-        let boxes = self.bvh_boxes(at, kind, &ray, sort);
+        let boxes = self.bvh_boxes(at, &first_all, kind, &ray, sort);
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
-        let triangle = self.bvh_triangle(at, kind, &ray);
+        let triangle = self.bvh_triangle(&first_all, kind, &ray);
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;
         // Kinds 6 and 7 (an instance, a procedural primitive): all ones in
         // the four dwords, as the hardware answers for these "user nodes"
         // (AMD GPURT IntersectCommon.hlsl: "User defined node. HW returns
-        // -1"; `bvh::USER_NODE`). A triangle miss before; fxceless 9a9091d1.
-        // The node's own bytes are the program's to read: the box and
-        // triangle readers above are not run for these lanes.
+        // -1"; `bvh::USER_NODE`).
         let other = bvh::USER_NODE.map(|v| self.s.m.i32(v));
         let i32t = self.s.t.i32;
         let mut results = Vec::with_capacity(4);
@@ -216,7 +231,7 @@ impl<'a> Lower<'a> {
                 vec![
                     (boxes[k], box_end),
                     (triangle[k], triangle_end),
-                    (other[k], leaf_block),
+                    (other[k], head),
                 ],
             );
             results.push((phi, zero));
@@ -282,7 +297,12 @@ impl<'a> Lower<'a> {
     /// `count` dwords of 64 bytes of a node from their byte `base` + `offset`
     /// (`base` computed, `offset` fixed), read four at a time.
     fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
-        let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let align_bytes = if base.is_none() && offset.is_multiple_of(16) {
+            16
+        } else {
+            4
+        };
+        let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(align_bytes));
         let (handle, start_byte) = match at {
             NodeAt::Buffer { handle, byte } | NodeAt::Memory { handle, byte, .. } => (handle, byte),
         };
@@ -334,79 +354,70 @@ impl<'a> Lower<'a> {
         self.split64(a)
     }
 
+    /// One child AABB slab test (`(b - origin) * inverse`, exact IEEE order),
+    /// returning `(child_id_or_none, enter_or_inf)`.
+    #[allow(clippy::too_many_arguments)]
+    fn bvh_test_box(
+        &mut self,
+        bx: [V; 6],
+        child: V,
+        mapped: Option<V>,
+        ray: &Ray,
+        inverse: [V; 3],
+        none: V,
+        infinity: V,
+        fzero: V,
+        sort: bool,
+    ) -> (V, V) {
+        let c = self.cur;
+        let (mut near, mut far) = ([fzero; 3], [fzero; 3]);
+        for a in 0..3 {
+            let low = self.s.m.bin(c, Bin::Sub, bx[a], ray.origin[a]);
+            let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
+            let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
+            let high = self.s.m.bin(c, Bin::Mul, high, inverse[a]);
+            near[a] = self.binary(36, low, high);
+            far[a] = self.binary(35, low, high);
+        }
+        let enter = self.binary(35, near[0], near[1]);
+        let enter = self.binary(35, enter, near[2]);
+        let leave = self.binary(36, far[0], far[1]);
+        let leave = self.binary(36, leave, far[2]);
+        let from = self.binary(35, enter, fzero);
+        // Ordered compares: a NaN anywhere is a miss.
+        let through = self.s.m.cmp(c, pred::OGE, leave, from);
+        let before = self.s.m.cmp(c, pred::OLT, enter, ray.extent);
+        let off = self.is_nan_f32(bx[0]);
+        let on = self.s.m.bool(true);
+        let on = self.s.m.bin(c, Bin::Xor, off, on);
+        let hit = self.s.m.bin(c, Bin::And, through, before);
+        let hit = self.s.m.bin(c, Bin::And, hit, on);
+        let has_child = self.s.m.cmp(c, pred::NE, child, none);
+        let hit = self.s.m.bin(c, Bin::And, hit, has_child);
+        let hit = match mapped {
+            Some(there) => self.s.m.bin(c, Bin::And, hit, there),
+            None => hit,
+        };
+        let id = self.s.m.select(c, hit, child, none);
+        let dist = if sort {
+            self.s.m.select(c, hit, enter, infinity)
+        } else {
+            infinity
+        };
+        (id, dist)
+    }
+
     /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
     /// current block and leaves `self.cur` at the block it ends in.
-    fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
+    ///
+    /// Tests boxes one at a time inside each branch (consuming boxes 0..1
+    /// before fetching the second 64 bytes of a 32-bit node, and unpacking
+    /// only 6 `f16` coords at a time for a 16-bit node) so only 4 child IDs
+    /// (+ 4 distances when sorting) cross `join` instead of 25 PHIs.
+    fn bvh_boxes(&mut self, at: NodeAt, first_all: &[V], kind: V, ray: &Ray, sort: bool) -> [V; 4] {
         let head = self.cur;
-        let children = self.bvh_node_words(at, None, 0, 4);
-        let k5 = self.s.m.i32(5);
-        let wide = self.s.m.cmp(head, pred::EQ, kind, k5);
-        let (wide_block, half_block) = (self.s.m.new_block(), self.s.m.new_block());
-        let join = self.s.m.new_block();
-        self.s
-            .m
-            .terminate(head, Term::CondBr(wide, wide_block, half_block));
-        // 32-bit floats: 24 dwords from byte 16.
-        self.cur = wide_block;
-        let k16 = self.s.m.i32(16);
-        let mut words = self.bvh_node_words(at, None, 16, 12);
-        let second = self.bvh_second_half(at);
-        words.extend(self.bvh_node_words(second, None, 0, 12));
-        let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
-        // (The look for the second half goes on in another block.)
-        let wide_block = self.cur;
-        self.s.m.terminate(wide_block, Term::Br(join));
-        // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
-        // of a dword first.
-        self.cur = half_block;
-        let words = self.bvh_node_words(at, None, 16, 12);
-        let f32t = self.s.t.f32;
-        let mut halves = Vec::with_capacity(24);
-        for n in 0..24 {
-            let mut h = words[n / 2];
-            if n % 2 == 1 {
-                h = self.s.m.bin(half_block, Bin::LShr, h, k16);
-            }
-            // The conversion reads the low 16 bits.
-            halves.push(self.s.op(
-                half_block,
-                "legacyF16ToF32",
-                Attr::ReadNone,
-                f32t,
-                131,
-                &[h],
-            ));
-        }
-        self.s.m.terminate(half_block, Term::Br(join));
-        self.cur = join;
-        // An address past the title window (the null view) reads zeros, which
-        // are a child and a box: no child of it is hit. A page in the window
-        // that nothing is bound to reads zeros too (residencyNonResidentStrict)
-        // and is tested as such: the old "no copy yet" case, a page the host
-        // would fetch, is gone (flatimpl 2026-11-29). Not proven: what the
-        // console's GPU reads at an unmapped page (rule 6; a walker reaching
-        // one follows a stale pointer, the title-crash lead). (The last two boxes of a 128-byte node are in
-        // its second half.)
-        let there = match (at, second) {
-            (NodeAt::Memory { mapped: first, .. }, NodeAt::Memory { mapped: last, .. }) => {
-                let i1t = self.s.m.type_of(first);
-                let mapped = self.s.m.phi(join, i1t);
-                self.s
-                    .m
-                    .set_phi(mapped, vec![(last, wide_block), (first, half_block)]);
-                let both = self.s.m.bin(join, Bin::And, first, mapped);
-                Some([first, first, both, both])
-            }
-            _ => None,
-        };
-        let mut coords = Vec::with_capacity(24);
-        for n in 0..24 {
-            let phi = self.s.m.phi(join, f32t);
-            self.s
-                .m
-                .set_phi(phi, vec![(floats[n], wide_block), (halves[n], half_block)]);
-            coords.push(phi);
-        }
+        let children = &first_all[0..4];
+        let first_words = &first_all[4..16];
         // The inverse direction held finite ([`bvh::boxes`]).
         let (most, least) = (
             self.s.m.f32(f32::MAX.to_bits()),
@@ -416,48 +427,124 @@ impl<'a> Lower<'a> {
             let x = self.binary(35, x, least);
             self.binary(36, x, most)
         });
-        let c = join;
         let (none, infinity, fzero) = (
             self.s.m.i32(bvh::NONE),
             self.s.m.f32(f32::INFINITY.to_bits()),
             self.s.m.f32(0),
         );
-        let mut ids = [none; 4];
-        let mut distances = [infinity; 4];
-        for n in 0..4 {
-            let bx = &coords[6 * n..6 * n + 6];
-            let (mut near, mut far) = ([fzero; 3], [fzero; 3]);
-            for a in 0..3 {
-                let low = self.s.m.bin(c, Bin::Sub, bx[a], ray.origin[a]);
-                let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
-                let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
-                let high = self.s.m.bin(c, Bin::Mul, high, inverse[a]);
-                near[a] = self.binary(36, low, high);
-                far[a] = self.binary(35, low, high);
+        let first_mapped = match at {
+            NodeAt::Memory { mapped, .. } => Some(mapped),
+            NodeAt::Buffer { .. } => None,
+        };
+        let k5 = self.s.m.i32(5);
+        let wide = self.s.m.cmp(head, pred::EQ, kind, k5);
+        let (wide_block, half_block) = (self.s.m.new_block(), self.s.m.new_block());
+        let join = self.s.m.new_block();
+        self.s
+            .m
+            .terminate(head, Term::CondBr(wide, wide_block, half_block));
+
+        // 32-bit floats: test boxes 0..1 from `first_words` BEFORE fetching
+        // the second 64 bytes so those 12 VGPRs are free across `bvh_second_half`.
+        self.cur = wide_block;
+        let mut wide_ids = [none; 4];
+        let mut wide_dists = [infinity; 4];
+        for n in 0..2 {
+            let bx = std::array::from_fn(|k| self.as_float(first_words[6 * n + k]));
+            (wide_ids[n], wide_dists[n]) = self.bvh_test_box(
+                bx,
+                children[n],
+                first_mapped,
+                ray,
+                inverse,
+                none,
+                infinity,
+                fzero,
+                sort,
+            );
+        }
+        let second = self.bvh_second_half(at);
+        let rest = self.bvh_node_words(second, None, 0, 12);
+        let both_mapped = match (first_mapped, second) {
+            (Some(first), NodeAt::Memory { mapped: last, .. }) => {
+                Some(self.s.m.bin(self.cur, Bin::And, first, last))
             }
-            let enter = self.binary(35, near[0], near[1]);
-            let enter = self.binary(35, enter, near[2]);
-            let leave = self.binary(36, far[0], far[1]);
-            let leave = self.binary(36, leave, far[2]);
-            let from = self.binary(35, enter, fzero);
-            // Ordered compares: a NaN anywhere is a miss.
-            let through = self.s.m.cmp(c, pred::OGE, leave, from);
-            let before = self.s.m.cmp(c, pred::OLT, enter, ray.extent);
-            let off = self.is_nan_f32(bx[0]);
-            let on = self.s.m.bool(true);
-            let on = self.s.m.bin(c, Bin::Xor, off, on);
-            let hit = self.s.m.bin(c, Bin::And, through, before);
-            let hit = self.s.m.bin(c, Bin::And, hit, on);
-            let child = self.s.m.cmp(c, pred::NE, children[n], none);
-            let hit = self.s.m.bin(c, Bin::And, hit, child);
-            let hit = match there {
-                Some(there) => self.s.m.bin(c, Bin::And, hit, there[n]),
-                None => hit,
-            };
-            ids[n] = self.s.m.select(c, hit, children[n], none);
-            distances[n] = self.s.m.select(c, hit, enter, infinity);
+            _ => None,
+        };
+        for n in 0..2 {
+            let bx = std::array::from_fn(|k| self.as_float(rest[6 * n + k]));
+            (wide_ids[2 + n], wide_dists[2 + n]) = self.bvh_test_box(
+                bx,
+                children[2 + n],
+                both_mapped,
+                ray,
+                inverse,
+                none,
+                infinity,
+                fzero,
+                sort,
+            );
+        }
+        let wide_end = self.cur;
+        self.s.m.terminate(wide_end, Term::Br(join));
+
+        // 16-bit floats: unpack only 6 halves (one box) at a time.
+        self.cur = half_block;
+        let f32t = self.s.t.f32;
+        let k16 = self.s.m.i32(16);
+        let mut half_ids = [none; 4];
+        let mut half_dists = [infinity; 4];
+        for n in 0..4 {
+            let bx = std::array::from_fn(|k| {
+                let mut h = first_words[3 * n + k / 2];
+                if k % 2 == 1 {
+                    h = self.s.m.bin(half_block, Bin::LShr, h, k16);
+                }
+                self.s.op(
+                    half_block,
+                    "legacyF16ToF32",
+                    Attr::ReadNone,
+                    f32t,
+                    131,
+                    &[h],
+                )
+            });
+            (half_ids[n], half_dists[n]) = self.bvh_test_box(
+                bx,
+                children[n],
+                first_mapped,
+                ray,
+                inverse,
+                none,
+                infinity,
+                fzero,
+                sort,
+            );
+        }
+        let half_end = self.cur;
+        self.s.m.terminate(half_end, Term::Br(join));
+
+        self.cur = join;
+        let c = join;
+        let i32t = self.s.t.i32;
+        let mut ids = [none; 4];
+        for n in 0..4 {
+            let phi = self.s.m.phi(join, i32t);
+            self.s
+                .m
+                .set_phi(phi, vec![(wide_ids[n], wide_end), (half_ids[n], half_end)]);
+            ids[n] = phi;
         }
         if sort {
+            let mut distances = [infinity; 4];
+            for n in 0..4 {
+                let phi = self.s.m.phi(join, f32t);
+                self.s.m.set_phi(
+                    phi,
+                    vec![(wide_dists[n], wide_end), (half_dists[n], half_end)],
+                );
+                distances[n] = phi;
+            }
             for (a, b) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
                 let swap = self.s.m.cmp(c, pred::OLT, distances[b], distances[a]);
                 let (da, db) = (distances[a], distances[b]);
@@ -488,14 +575,10 @@ impl<'a> Lower<'a> {
     }
 
     /// The triangle test ([`bvh::triangle`] of [`bvh::triangle_vertices`]):
-    /// four result dwords, made in the current block.
-    fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray) -> [V; 4] {
+    /// four result dwords, made in the current block from the 16 pre-loaded dwords.
+    fn bvh_triangle(&mut self, whole: &[V], kind: V, ray: &Ray) -> [V; 4] {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        // The node's 16 dwords once, contiguous: one run of loads instead of
-        // the id dword and each vertex at its own per-lane offset. The same 64
-        // bytes, so the same answer (`docs/learnings/bvh-node-read.md`).
-        let whole = self.bvh_node_words(at, None, 0, 16);
         // The triangle's byte of the dword at byte 60: which of its
         // vertices barycentric I and J weigh.
         let id = whole[15];
@@ -623,5 +706,153 @@ impl<'a> Lower<'a> {
             let f = self.s.m.select(c, hit, out[n], miss[n]);
             self.as_int(f)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::bvh;
+    use crate::emit::lower;
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    fn bvh_program(wide: bool, memory: bool, sort: bool) -> NativeProgram {
+        let mut w = vec![
+            0xBE85_0380u32, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            0xF408_0302,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+            0x3428_0086, // v_lshlrev_b32 v20, 6, v0
+            0xE038_1000,
+            0x8002_0114, // buffer_load_dwordx4 v[1:4], v20, s[8:11], 0 offen
+            0xE038_1010,
+            0x8002_0514, // buffer_load_dwordx4 v[5:8], v20, s[8:11], 0 offen offset:16
+            0xE038_1020,
+            0x8002_0914, // buffer_load_dwordx4 v[9:12], v20, s[8:11], 0 offen offset:32
+            0xE030_1030,
+            0x8002_1114, // buffer_load_dword v17, v20, s[8:11], 0 offen offset:48
+        ];
+        for k in 0..4u32 {
+            w.push(0x7E00_0200 | (13 + k) << 17 | (0x81 + k)); // v_mov_b32 v13+k, 1+k
+        }
+        let rsrc = if !memory {
+            8u32
+        } else {
+            w.extend([0xBE98_03FF, 0]); // s_mov_b32 s24, 0
+            if sort {
+                w.push(0xBE99_0B81); // s_brev_b32 s25, 1 (BOX_SORT)
+            } else {
+                w.extend([0xBE99_03FF, 0]); // s_mov_b32 s25, 0
+            }
+            w.extend([0xBE9A_03C1, 0xBE9B_03FF, 0x8900_03FF]);
+            24
+        };
+        w.extend([
+            0xBE94_037E, // s_mov_b32 s20, exec_lo
+            0x7DAA_2280, // v_cmpx_ne_u32 exec_lo, 0, v17
+        ]);
+        let first = 0x0000_0D01 | (rsrc >> 2) << 16;
+        if wide {
+            w.extend([0xF19C_9F07, first, 0x0504_0302, 0x0908_0706, 0x000C_0B0A]);
+        } else {
+            w.extend([0xF198_9F07, first, 0x0605_0403, 0x0A09_0807, 0x0000_0C0B]);
+        }
+        w.extend([
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0x342A_0084, // v_lshlrev_b32 v21, 4, v0
+            0xE078_1000,
+            0x8003_0D15, // buffer_store_dwordx4 v[13:16], v21, s[12:15], 0 offen
+            0xBF81_0000, // s_endpgm
+        ]);
+        let table = |kind, at| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
+        };
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 32,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            }],
+            used: vec![table(ResourceType::Srv, 0), table(ResourceType::Uav, 8)],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: w.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        }
+    }
+
+    fn lower_bvh(wide: bool, memory: bool, sort: bool) -> lower::Lowered {
+        let native = bvh_program(wide, memory, sort);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+    }
+
+    #[test]
+    fn bvh_boxes_join_collapses_phis_and_guards_memory_lookup() {
+        let buf_baseline = lower_bvh(true, false, true);
+        assert!(buf_baseline.max_block_phis <= 8);
+        assert!(
+            buf_baseline.raw_buffer_loads <= 12,
+            "unified 64B fetch should not duplicate box/triangle loads: got {}",
+            buf_baseline.raw_buffer_loads
+        );
+        assert!(!buf_baseline.dxil.is_empty());
+
+        for (wide, sort, max_join_phis) in [
+            (true, true, 8usize),
+            (true, false, 4usize),
+            (false, true, 8usize),
+        ] {
+            let l = lower_bvh(wide, true, sort);
+            assert!(
+                l.max_block_phis <= max_join_phis,
+                "wide={wide} sort={sort}: max block PHIs = {}, expected <= {max_join_phis}",
+                l.max_block_phis
+            );
+            assert_eq!(
+                l.entry_heap_handles, buf_baseline.entry_heap_handles,
+                "wide={wide} sort={sort}: bvh_memory lookup must stay guarded out of entry block"
+            );
+            assert!(
+                l.raw_buffer_loads <= 12,
+                "wide={wide} sort={sort}: unified 64B fetch should keep rawBufferLoads <= 12, got {}",
+                l.raw_buffer_loads
+            );
+            assert!(l.memory_lookups >= 1);
+            assert!(!l.dxil.is_empty());
+        }
+        // Sanity check USER_NODE constant is still all-ones.
+        assert_eq!(bvh::USER_NODE, [u32::MAX; 4]);
     }
 }

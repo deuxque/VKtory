@@ -108,6 +108,15 @@ pub(crate) struct Lowered {
     pub cmp_preds: Vec<u8>,
     #[cfg(test)]
     pub selects: usize,
+    /// Peak PHI count in any single emitted basic block.
+    #[cfg(test)]
+    pub max_block_phis: usize,
+    /// Total `dx.op.rawBufferLoad.*` calls in the emitted module.
+    #[cfg(test)]
+    pub raw_buffer_loads: usize,
+    /// `dx.op.createHandleFromHeap` calls in the entry block (block 0).
+    #[cfg(test)]
+    pub entry_heap_handles: usize,
     /// The host group's size where it is not the console's (two console lanes a thread).
     #[cfg(test)]
     pub host_threads: Option<[u32; 3]>,
@@ -2126,6 +2135,12 @@ impl<'a> Lower<'a> {
             cmp_preds: self.s.m.cmp_preds(),
             #[cfg(test)]
             selects: self.s.m.select_count(),
+            #[cfg(test)]
+            max_block_phis: self.s.m.max_block_phis(),
+            #[cfg(test)]
+            raw_buffer_loads: self.s.m.call_count("dx.op.rawBufferLoad."),
+            #[cfg(test)]
+            entry_heap_handles: self.s.m.block_call_count(0, "dx.op.createHandleFromHeap"),
             #[cfg(test)]
             host_threads: self.s.host_threads,
             dxil: self.s.finish(),
