@@ -54,7 +54,7 @@ impl Memory {
         if len <= chunk_size / 2 {
             for &id in &st.by_kind[kind.index()] {
                 let c = st.chunks.get_mut(&id).unwrap();
-                if c.dedicated { continue; }
+                if c.dedicated || c.pending_destroy { continue; }
                 if let Some(off) = c.free.alloc(len, align) { return Ok((id, off)); }
             }
             let size = chunk_size;

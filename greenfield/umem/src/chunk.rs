@@ -41,6 +41,10 @@ pub(crate) struct Chunk {
     pub(crate) device_address: u64,
     pub(crate) free: FreeList,
     pub(crate) dedicated: bool,
+    /// Active in-place image pins preventing this chunk from being destroyed/freed while bound.
+    pub(crate) pins: u32,
+    /// Set when `destroy_chunk` was requested while `pins > 0`; destroyed once `pins` reaches 0.
+    pub(crate) pending_destroy: bool,
 }
 
 /// # Safety
@@ -160,11 +164,53 @@ impl Memory {
         bindlog::line(format_args!("chunk new {id} mem={:#x} buf={:#x} da={da:#x} size={size:#x} {kind:?}",
             vk::Handle::as_raw(memory), vk::Handle::as_raw(buffer)));
         st.chunks.insert(id, Chunk { kind, memory, buffer, file, size, device_address: da,
-            free: FreeList::new(size), dedicated });
+            free: FreeList::new(size), dedicated, pins: 0, pending_destroy: false });
         st.by_kind[kind.index()].push(id);
         self.held[kind.index()].fetch_add(size, Relaxed);
         st.stats.chunks_created += 1;
         id
+    }
+
+    /// Atomically looks up the chunk backing `cpu` under the state lock and pins it so it cannot
+    /// be destroyed or buried while an in-place image binds it. Returns
+    /// `(memory, chunk_offset, contiguous_run, memory_type_index, kind, chunk_id)`.
+    /// Callers must pair every `Some` with [`Self::unpin_chunk`] once the image is destroyed after
+    /// GPU retirement.
+    pub fn pin_memory(&self, cpu: usize) -> Option<(vk::DeviceMemory, u64, u64, u32, Kind, u32)> {
+        let mut st = crate::lockwait::lock(&self.state).unwrap();
+        let (&start, m) = st.maps.range(..=cpu).next_back()?;
+        if cpu >= start + m.len as usize {
+            return None;
+        }
+        let delta = (cpu - start) as u64;
+        let off = m.chunk_off + delta;
+        let run = m.run.saturating_sub(delta);
+        let chunk_id = m.chunk;
+        let c = st.chunks.get_mut(&chunk_id)?;
+        if c.pending_destroy || off >= c.size {
+            return None;
+        }
+        let ty = self.types[c.kind.index()]?;
+        c.pins += 1;
+        Some((c.memory, off, run.min(c.size - off), ty, c.kind, chunk_id))
+    }
+
+    /// Releases one pin acquired via [`Self::pin_memory`]. If the chunk was deferred for destruction
+    /// while pinned and no pins remain, destroys and buries it now.
+    pub fn unpin_chunk(&self, id: u32) {
+        let mut st = crate::lockwait::lock(&self.state).unwrap();
+        let destroy = if let Some(c) = st.chunks.get_mut(&id) {
+            debug_assert!(c.pins > 0, "unpin_chunk on unpinned chunk {id}");
+            c.pins = c.pins.saturating_sub(1);
+            c.pins == 0 && c.pending_destroy
+        } else {
+            false
+        };
+        if destroy {
+            // SAFETY: `st` is held, `pending_destroy` means no live mappings/pieces remain, and
+            // `pins` just reached 0.
+            unsafe { self.destroy_chunk(&mut st, id) };
+        }
     }
 
     /// # Safety
@@ -172,6 +218,12 @@ impl Memory {
     /// `st` must be held and `id` must name a chunk of this `Memory` with no live mappings or GPU
     /// use: `unbind_stale` flushes the queued unbinds before `bury` frees the handles.
     pub(crate) unsafe fn destroy_chunk(&self, st: &mut State, id: u32) {
+        if let Some(c) = st.chunks.get_mut(&id) {
+            if c.pins > 0 {
+                c.pending_destroy = true;
+                return;
+            }
+        }
         self.unbind_stale(st, id, 0, u64::MAX);
         if let Some(c) = st.chunks.remove(&id) {
             bindlog::line(format_args!("chunk dead {id} da={:#x} size={:#x}", c.device_address, c.size));

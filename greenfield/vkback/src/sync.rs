@@ -133,6 +133,8 @@ impl VulkanBackend {
             "op: clear" => self.clear_att.take().into_iter().collect(),
             _ => vec![],
         };
+        self.flush_rtplace_discards(cb);
+        self.rtplace_note_uses(&atts);
         let continuing = class == "op: draw" && self.same_pass();
         if continuing {
             // Same pass: Vulkan keeps primitive order for attachment writes, as D3D12 does.

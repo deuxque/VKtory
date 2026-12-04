@@ -111,26 +111,32 @@ impl VulkanBackend {
             let req = self.d.dev.get_image_memory_requirements(image);
             self.pf("img:   of which vkGetImageMemoryRequirements", tq);
             let tq = crate::tick::Tick::now();
-            // Live: from a block (one allocation per 256 MiB, not per image); its memory is null in
-            // the Img and goes back to the arena with the image.
-            let gtt = gtt_wanted.then(|| self.gtt_memory_type(req.memory_type_bits)).flatten();
-            let ty = gtt.or_else(|| self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL));
-            let sub = if self.live { ty.and_then(|ty| self.arena_memory(image, ty, req)) } else { None };
-            let mem = match sub {
-                Some((m, off, piece)) => {
-                    let tb = crate::tick::Tick::now();
-                    self.d.dev.bind_image_memory(image, m, off).map_err(|e| e.to_string())?;
-                    self.pf("img:    of which vkBindImageMemory", tb);
-                    self.arena_of.insert(image, piece);
-                    if gtt.is_some() {
-                        self.life.in_gtt(image, req.size);
+            // Stage 1 opt-in: bind eligible optimal color RTs in place over their umem VRAM chunk.
+            let in_place_rt = self.try_bind_rt_in_place(id, desc, is_depth, image, req, key)?;
+            let mem = if in_place_rt {
+                vk::DeviceMemory::null()
+            } else {
+                // Live: from a block (one allocation per 256 MiB, not per image); its memory is null in
+                // the Img and goes back to the arena with the image.
+                let gtt = gtt_wanted.then(|| self.gtt_memory_type(req.memory_type_bits)).flatten();
+                let ty = gtt.or_else(|| self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL));
+                let sub = if self.live { ty.and_then(|ty| self.arena_memory(image, ty, req)) } else { None };
+                match sub {
+                    Some((m, off, piece)) => {
+                        let tb = crate::tick::Tick::now();
+                        self.d.dev.bind_image_memory(image, m, off).map_err(|e| e.to_string())?;
+                        self.pf("img:    of which vkBindImageMemory", tb);
+                        self.arena_of.insert(image, piece);
+                        if gtt.is_some() {
+                            self.life.in_gtt(image, req.size);
+                        }
+                        vk::DeviceMemory::null()
                     }
-                    vk::DeviceMemory::null()
-                }
-                None => {
-                    let mem = self.own_memory(req, image)?;
-                    self.d.dev.bind_image_memory(image, mem, 0).map_err(|e| e.to_string())?;
-                    mem
+                    None => {
+                        let mem = self.own_memory(req, image)?;
+                        self.d.dev.bind_image_memory(image, mem, 0).map_err(|e| e.to_string())?;
+                        mem
+                    }
                 }
             };
             self.pf("img:   of which arena/own memory + vkBindImageMemory", tq);
@@ -163,7 +169,7 @@ impl VulkanBackend {
             let t0 = crate::tick::Tick::now();
             self.upload(id, &img, key)?;
             self.pf("img:  upload (provider, fill prepare, record)", t0);
-            if live && !self.tex_filled(id) {
+            if live && !in_place_rt && !self.tex_filled(id) {
                 if crate::fmt::is_bc(fmt) {
                     self.clear_compressed(image, desc, mips, layers)?;
                 } else {

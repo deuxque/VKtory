@@ -444,3 +444,22 @@ fn radv_chunks_are_not_exported() {
         assert_eq!(h.mem.chunk_handle().is_empty(), !forced, "RADV: plain chunks unless UMEM_CHUNK_EXPORT=1");
     }
 }
+
+/// Pinning a chunk for an in-place image prevents `free()` from destroying/burying the chunk while
+/// the pin is held; `unpin_chunk` triggers deferred destruction once the pin drops to 0.
+#[test]
+fn pinned_chunk_survives_free_until_unpinned() {
+    let h = harness(small_cfg());
+    // Dedicated chunk (> small_cfg().chunk_size / 2) so `decommit()` immediately attempts `destroy_chunk`.
+    let len = 12 * MIB;
+    let addr = window(len);
+    let blk = h.mem.commit(Kind::Vram, addr, len).unwrap();
+    let (_, _, run, _, kind, chunk_id) = h.mem.pin_memory(addr).expect("pin_memory");
+    assert_eq!(kind, Kind::Vram);
+    assert!(run >= len);
+    let before_freed = h.mem.stats().chunks_freed;
+    h.mem.decommit(&blk).unwrap();
+    assert_eq!(h.mem.stats().chunks_freed, before_freed, "pinned chunk must not be destroyed on decommit()");
+    h.mem.unpin_chunk(chunk_id);
+    assert_eq!(h.mem.stats().chunks_freed, before_freed + 1, "deferred chunk must be destroyed once unpinned");
+}

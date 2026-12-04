@@ -1072,6 +1072,7 @@ impl Drop for Memory {
             // Queued binds name the windows and chunks: they run (or are dropped) before those go.
             st.pending.clear(); st.pending_ranges.clear(); self.drop_unsent(); self.set_reader_timeline(vk::Semaphore::null());
             self.device.device_wait_idle().ok();
+            for c in st.chunks.values_mut() { c.pins = 0; }
             let ids: Vec<u32> = st.chunks.keys().copied().collect();
             for id in ids { self.destroy_chunk(&mut st, id); }
             self.device.device_wait_idle().ok();

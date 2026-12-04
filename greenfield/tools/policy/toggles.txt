@@ -95,6 +95,7 @@ VKB_PTRACE_ANY         debug  prctl(PR_SET_PTRACER_ANY) for eu-stack
 VKB_REFRESH_MS         tune
 VKB_RTCHECK            path   structure check: builder stages, header changes, bad instances per frame, to this file (rtcheck.rs, struct-writer)
 VKB_RTCHECK_OPS        debug  <frames>[:<times>]: per-op frames once a structure header is none for two frames (rtcheck.rs)
+VKB_RT_IN_PLACE        ab     1 = bind eligible optimal color render targets in place over umem VRAM chunks (rtplace.rs, rtinplace stage 1)
 VKB_SHADER_STORE       path   shader store folder (default ~/.local/share/victory/shader-store; 0: no recording, no warm-up; shaderstore.rs)
 VKB_SKIP_FILE          debug  pipelines to skip
 VKB_SYNC_OPS           debug  submit and wait per op: the only way to pin a hang

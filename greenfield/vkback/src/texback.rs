@@ -71,8 +71,12 @@ pub(crate) struct TexBack {
 }
 
 /// Whether a texture of description `d` is of a kind written back.
-fn wanted(d: &ResourceDesc) -> bool {
+pub(crate) fn is_wanted(d: &ResourceDesc) -> bool {
     d.dimension == 3 && d.samples <= 1 && KINDS.contains(&(d.width, d.height, d.format))
+}
+
+fn wanted(d: &ResourceDesc) -> bool {
+    is_wanted(d)
 }
 
 impl TexBack {

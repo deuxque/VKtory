@@ -230,8 +230,9 @@ impl VulkanBackend {
                 k(u.backed)
             )
         }).unwrap_or_default();
+        let rt = self.rtplace_report();
         format!(
-            "GPU-written arena images {}: ours {} MB (estimate {} MB), title's {} MB (data planes; no console layout {no_layout}); ours larger for {larger} (+{} MB; the others fit by size, {} MB ours), smaller for {smaller} (-{} MB); with a title address {} ({} MB title), at 0 {zero}, none {none}; sharing title addresses: {title_line}{mem}; census {} us",
+            "GPU-written arena images {}: ours {} MB (estimate {} MB), title's {} MB (data planes; no console layout {no_layout}); ours larger for {larger} (+{} MB; the others fit by size, {} MB ours), smaller for {smaller} (-{} MB); with a title address {} ({} MB title), at 0 {zero}, none {none}; sharing title addresses: {title_line}{mem}{rt}; census {} us",
             all.len(),
             mb(ours),
             mb(est),
