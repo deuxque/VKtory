@@ -40,6 +40,7 @@ pub mod pipestate;
 mod census;
 mod uav;
 mod texback;
+mod rtplace;
 pub mod arena;
 pub mod fx;
 pub mod warm;
@@ -480,6 +481,7 @@ pub struct VulkanBackend {
     snap: Option<(u64, Vec<u8>)>,
     written: fx::FxSet<u32>,
     texback: texback::TexBack,
+    rtplace: rtplace::RtPlace,
     pub slot_writes: (u64, u64),
     msdebug: Option<Buf>,
     qpool: vk::QueryPool,
@@ -838,6 +840,7 @@ impl VulkanBackend {
                 snap: None,
                 written: Default::default(),
                 texback: Default::default(),
+                rtplace: rtplace::RtPlace::new(),
                 slot_writes: (0, 0),
                 msdebug: None,
                 // VKB_WATCH_PIPELINE=<hex id>: dumps the push words of that pipeline's draws and
@@ -1318,6 +1321,7 @@ impl VulkanBackend {
                         if let Some(p) = self.arena_of.remove(&i.image) {
                             self.arena.free(p);
                         }
+                        self.rtplace_freed(i.image);
                         self.life.image_freed(i.image);
                     }
                 }
@@ -1355,6 +1359,7 @@ impl VulkanBackend {
     }
 
     fn pre_op_inner(&mut self, cb: vk::CommandBuffer) {
+        self.flush_rtplace_discards(cb);
         if self.pending.is_empty() {
             if self.dirty {
                 self.barrier_all(cb);
@@ -3269,6 +3274,7 @@ impl Backend for VulkanBackend {
                         self.lazy.insert(obj.id, (d, frame::texture::TexKey::Object(obj.id)));
                         return;
                     }
+                    self.rtplace.next_addr = r.address.or(obj.addresses.first().copied()).or_else(|| r.heap.and_then(|(h, off)| self.cfg.heap_addrs.get(&h).map(|b| b + off)));
                     match self.make_image(&d, obj.id, Some(frame::texture::TexKey::Object(obj.id))) {
                         Ok(i) => {
                             self.image_made(obj.id, i);
@@ -3339,6 +3345,7 @@ impl Backend for VulkanBackend {
         }
         self.twin_slots.retain(|_, v| v.0 != id);
         self.texback_gone(id);
+        self.rtplace.gone_id(id);
         self.targets.remove(id);
         self.naming.remove(&id);
         crate::slotwrite::destroyed(id, self.frame_no);
@@ -3375,7 +3382,7 @@ impl Backend for VulkanBackend {
         }
     }
     fn barrier_groups(&mut self, g: &[frame::d3d::BarrierGroup]) {
-        self.need_barrier = true; self.tlcap_groups(g);
+        self.need_barrier = true; self.tlcap_groups(g); self.rtplace_barrier_groups(g);
         self.sync_stats.title_barriers += 1;
     }
     fn sync(&mut self, _a: u32, _b: u32, _c: u64, _d: u64) {
@@ -4056,6 +4063,7 @@ impl Drop for VulkanBackend {
                 self.d.free_buf(b);
             }
             self.arena_of.clear();
+            self.rtplace_clear();
             self.arena.destroy(&self.d.dev);
             for (b, _) in [self.fill_ring.take(), self.run_ring.take(), self.upload_ring.take()].into_iter().flatten() {
                 self.d.free_buf(b);

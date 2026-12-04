@@ -430,3 +430,36 @@ fn gpu_only_pool_view_has_no_cpu_mapping_and_reads_through_backing() {
     h.mem.unview(gpu, 64 * KIB).unwrap();
     h.mem.destroy_pool(pool).unwrap();
 }
+
+/// On RADV the chunks are plain memory mapped through the driver's DRM fd (chunk.rs); the export is
+/// only the fallback (forced with UMEM_CHUNK_EXPORT=1). Elsewhere either is valid.
+#[test]
+fn radv_chunks_are_not_exported() {
+    let h = harness(small_cfg());
+    let mut drv = ash::vk::PhysicalDeviceDriverProperties::default();
+    let mut p2 = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut drv);
+    unsafe { h.mem.instance().get_physical_device_properties2(h.mem.physical_device(), &mut p2) };
+    let forced = std::env::var("UMEM_CHUNK_EXPORT").is_ok_and(|v| v.trim() == "1");
+    if drv.driver_id == ash::vk::DriverId::MESA_RADV {
+        assert_eq!(h.mem.chunk_handle().is_empty(), !forced, "RADV: plain chunks unless UMEM_CHUNK_EXPORT=1");
+    }
+}
+
+/// Pinning a chunk for an in-place image prevents `free()` from destroying/burying the chunk while
+/// the pin is held; `unpin_chunk` triggers deferred destruction once the pin drops to 0.
+#[test]
+fn pinned_chunk_survives_free_until_unpinned() {
+    let h = harness(small_cfg());
+    // Dedicated chunk (> small_cfg().chunk_size / 2) so `decommit()` immediately attempts `destroy_chunk`.
+    let len = 12 * MIB;
+    let addr = window(len);
+    let blk = h.mem.commit(Kind::Vram, addr, len).unwrap();
+    let (_, _, run, _, kind, chunk_id) = h.mem.pin_memory(addr).expect("pin_memory");
+    assert_eq!(kind, Kind::Vram);
+    assert!(run >= len);
+    let before_freed = h.mem.stats().chunks_freed;
+    h.mem.decommit(&blk).unwrap();
+    assert_eq!(h.mem.stats().chunks_freed, before_freed, "pinned chunk must not be destroyed on decommit()");
+    h.mem.unpin_chunk(chunk_id);
+    assert_eq!(h.mem.stats().chunks_freed, before_freed + 1, "deferred chunk must be destroyed once unpinned");
+}

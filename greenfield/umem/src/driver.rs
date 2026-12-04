@@ -15,8 +15,12 @@ pub(crate) struct Driver {
 }
 impl Driver {
     pub fn of() -> Driver { Driver { bias: BIAS_REQUEST } }
-    /// The external memory handle type of the chunks, declared on the windows that bind them.
+    /// The external memory handle type of the chunks when exported, declared on the windows that bind them.
     pub fn handle(self) -> vk::ExternalMemoryHandleTypeFlags { EXPORT }
+    /// The external memory handle type for images/buffers bound over chunks: `EXPORT` when exported, empty for plain DRM-mapped chunks.
+    pub fn chunk_handle(self, exported: bool) -> vk::ExternalMemoryHandleTypeFlags {
+        if exported { self.handle() } else { vk::ExternalMemoryHandleTypeFlags::empty() }
+    }
     /// The device extension the chunks come through.
     pub fn ext(self) -> &'static std::ffi::CStr { ash::khr::external_memory_fd::NAME }
     /// The kind a request for `kind` is placed in: the kind asked for.

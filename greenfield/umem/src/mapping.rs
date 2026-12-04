@@ -152,15 +152,15 @@ impl Memory {
         };
         let id = st.next_block;
         st.next_block += 1;
-        let fds: Vec<i32> = extents.iter().map(|x| st.chunks[&x.chunk].fd).collect();
+        let files: Vec<crate::chunk::ChunkFile> = extents.iter().map(|x| st.chunks[&x.chunk].file).collect();
         let claim = st.claim(vec![(addr, end)], extents.iter().map(|x| x.chunk).collect());
         drop(held);
         drop(st);
 
         let mut mapped = 0;
         let mut res = Ok(());
-        for (x, &fd) in extents.iter().zip(&fds) {
-            if let Err(e) = unsafe { map_fd(fd, x.chunk_off, x.len, addr + x.block_off as usize, prot.bits()) } {
+        for (x, &f) in extents.iter().zip(&files) {
+            if let Err(e) = unsafe { map_fd(f, x.chunk_off, x.len, addr + x.block_off as usize, prot.bits()) } {
                 res = Err(e);
                 break;
             }
@@ -197,14 +197,14 @@ impl Memory {
         Ok(Block { id, kind: kind_got, requested, addr, len, extents: out })
     }
 
-    /// Step 2 and 3 of the mapping operations: mmap each piece `(dst, len, chunk, chunk_off, fd)`
+    /// Step 2 and 3 of the mapping operations: mmap each piece `(dst, len, chunk, chunk_off, chunk file)`
     /// read-write (`cpu`; a GPU-only view maps nothing), then enter the ones mapped (in order, up to the
     /// first failure) and drop the claim.
-    fn map_pieces(&self, block: u64, pieces: &[(usize, u64, u32, u64, i32)], claim: Claim, pool: bool, cpu: bool) -> Result<()> {
+    fn map_pieces(&self, block: u64, pieces: &[(usize, u64, u32, u64, crate::chunk::ChunkFile)], claim: Claim, pool: bool, cpu: bool) -> Result<()> {
         let mut res = Ok(());
         let mut mapped = if cpu { 0 } else { pieces.len() };
-        for &(dst, len, _, chunk_off, fd) in pieces.iter().take_while(|_| cpu) {
-            if let Err(e) = unsafe { map_fd(fd, chunk_off, len, dst, libc::PROT_READ | libc::PROT_WRITE) } {
+        for &(dst, len, _, chunk_off, f) in pieces.iter().take_while(|_| cpu) {
+            if let Err(e) = unsafe { map_fd(f, chunk_off, len, dst, libc::PROT_READ | libc::PROT_WRITE) } {
                 res = Err(e);
                 break;
             }
@@ -245,7 +245,7 @@ impl Memory {
             if lo >= hi {
                 continue;
             }
-            pieces.push((at + (lo - offset) as usize, hi - lo, x.chunk, x.chunk_off + (lo - x.block_off), st.chunks[&x.chunk].fd));
+            pieces.push((at + (lo - offset) as usize, hi - lo, x.chunk, x.chunk_off + (lo - x.block_off), st.chunks[&x.chunk].file));
         }
         let claim = st.claim(vec![(at, at + len as usize)], pieces.iter().map(|p| p.2).collect());
         drop(held);
@@ -355,18 +355,11 @@ impl Memory {
             let n = (out.len() - done).min(ms + m.len as usize - a);
             let off = m.chunk_off + (a - ms) as u64;
             let (base, pre) = (off / PAGE * PAGE, (off % PAGE) as usize);
-            let fd = st.chunks[&m.chunk].fd;
+            let f = st.chunks[&m.chunk].file;
             let _t = crate::span!("sys read_backing");
-            // SAFETY: a fresh read-only mapping of our own chunk, unmapped below.
-            let p = unsafe { libc::mmap(std::ptr::null_mut(), n + pre, libc::PROT_READ, libc::MAP_SHARED, fd, base as libc::off_t) };
-            if p == libc::MAP_FAILED {
-                return Err(os_err());
-            }
-            // SAFETY: `n` bytes from `pre` on lie in the mapping just made.
-            unsafe {
-                std::ptr::copy_nonoverlapping((p as *const u8).add(pre), out.as_mut_ptr().add(done), n);
-                libc::munmap(p, n + pre);
-            }
+            let t = f.map_read(base, n + pre).map_err(Error::Os)?;
+            // SAFETY: `n` bytes from `pre` on lie in the mapping (`map_read`), unmapped when `t` drops.
+            unsafe { std::ptr::copy_nonoverlapping(t.data.add(pre), out.as_mut_ptr().add(done), n) };
             done += n;
         }
         Ok(())
@@ -466,7 +459,7 @@ impl Memory {
                 let idx = (lo / cs) as usize;
                 let hi = (offset + len).min((idx as u64 + 1) * cs);
                 let chunk = st.pools[&pool.0].backing[idx].expect("pool chunk backed above").0;
-                pieces.push((at + (lo - offset) as usize, hi - lo, chunk, lo - idx as u64 * cs, st.chunks[&chunk].fd));
+                pieces.push((at + (lo - offset) as usize, hi - lo, chunk, lo - idx as u64 * cs, st.chunks[&chunk].file));
                 lo = hi;
             }
             let claim = st.claim(vec![(at, at + len as usize)], pieces.iter().map(|p| p.2).collect());

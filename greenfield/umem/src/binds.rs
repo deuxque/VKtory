@@ -293,10 +293,10 @@ impl Memory {
         let len = v.end - s;
         let page = PAGE;
         let (off, pre) = (v.chunk_off / page * page, (v.chunk_off % page) as usize);
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), len + pre, libc::PROT_READ, libc::MAP_SHARED, c.fd, off as libc::off_t) };
-        if p == libc::MAP_FAILED { st.stats.stale_checks_failed += 1; return; }
-        let now = unsafe { content_hash((p as *const u8).add(pre), len) };
-        unsafe { libc::munmap(p, len + pre) };
+        let Ok(t) = c.file.map_read(off, len + pre) else { st.stats.stale_checks_failed += 1; return };
+        // SAFETY: `len` bytes from `pre` on lie in the mapping (`map_read`), unmapped when `t` drops.
+        let now = unsafe { content_hash(t.data.add(pre), len) };
+        drop(t);
         st.stats.stale_checks += 1;
         if now == before { return; }
         // Shown at another address meanwhile (the title may write it there): not a stray write.

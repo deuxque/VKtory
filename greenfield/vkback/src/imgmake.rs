@@ -111,26 +111,32 @@ impl VulkanBackend {
             let req = self.d.dev.get_image_memory_requirements(image);
             self.pf("img:   of which vkGetImageMemoryRequirements", tq);
             let tq = crate::tick::Tick::now();
-            // Live: from a block (one allocation per 256 MiB, not per image); its memory is null in
-            // the Img and goes back to the arena with the image.
-            let gtt = gtt_wanted.then(|| self.gtt_memory_type(req.memory_type_bits)).flatten();
-            let ty = gtt.or_else(|| self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL));
-            let sub = if self.live { ty.and_then(|ty| self.arena_memory(image, ty, req)) } else { None };
-            let mem = match sub {
-                Some((m, off, piece)) => {
-                    let tb = crate::tick::Tick::now();
-                    self.d.dev.bind_image_memory(image, m, off).map_err(|e| e.to_string())?;
-                    self.pf("img:    of which vkBindImageMemory", tb);
-                    self.arena_of.insert(image, piece);
-                    if gtt.is_some() {
-                        self.life.in_gtt(image, req.size);
+            // Stage 1 opt-in: bind eligible optimal color RTs in place over their umem VRAM chunk.
+            let in_place_rt = self.try_bind_rt_in_place(id, desc, is_depth, image, req, key)?;
+            let mem = if in_place_rt {
+                vk::DeviceMemory::null()
+            } else {
+                // Live: from a block (one allocation per 256 MiB, not per image); its memory is null in
+                // the Img and goes back to the arena with the image.
+                let gtt = gtt_wanted.then(|| self.gtt_memory_type(req.memory_type_bits)).flatten();
+                let ty = gtt.or_else(|| self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL));
+                let sub = if self.live { ty.and_then(|ty| self.arena_memory(image, ty, req)) } else { None };
+                match sub {
+                    Some((m, off, piece)) => {
+                        let tb = crate::tick::Tick::now();
+                        self.d.dev.bind_image_memory(image, m, off).map_err(|e| e.to_string())?;
+                        self.pf("img:    of which vkBindImageMemory", tb);
+                        self.arena_of.insert(image, piece);
+                        if gtt.is_some() {
+                            self.life.in_gtt(image, req.size);
+                        }
+                        vk::DeviceMemory::null()
                     }
-                    vk::DeviceMemory::null()
-                }
-                None => {
-                    let mem = self.own_memory(req, image)?;
-                    self.d.dev.bind_image_memory(image, mem, 0).map_err(|e| e.to_string())?;
-                    mem
+                    None => {
+                        let mem = self.own_memory(req, image)?;
+                        self.d.dev.bind_image_memory(image, mem, 0).map_err(|e| e.to_string())?;
+                        mem
+                    }
                 }
             };
             self.pf("img:   of which arena/own memory + vkBindImageMemory", tq);
@@ -163,7 +169,7 @@ impl VulkanBackend {
             let t0 = crate::tick::Tick::now();
             self.upload(id, &img, key)?;
             self.pf("img:  upload (provider, fill prepare, record)", t0);
-            if live && !self.tex_filled(id) {
+            if live && !in_place_rt && !self.tex_filled(id) {
                 if crate::fmt::is_bc(fmt) {
                     self.clear_compressed(image, desc, mips, layers)?;
                 } else {
@@ -222,28 +228,36 @@ impl VulkanBackend {
         // footprint copies into it too, so the destination usage is not conditional on `uav`.
         let usage = if uav { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::empty() };
         let img_usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | usage;
-        // The title's memory is external (umem `chunk_handle`: an opaque fd on RADV), so the image declares that
-        // handle type (VUID-vkBindImageMemory-memory-02728) and the driver must support it for this
-        // image (VUID-VkExportMemoryAllocateInfo-handleTypes-09860). RADV supports it for every linear
-        // 2D colour format checked; where a driver does not, the usual (copying) image is made.
+        // Exported title memory (umem's fallback, `chunk_handle` = OPAQUE_FD): the image declares
+        // that handle type (VUID-vkBindImageMemory-memory-02728) and the driver must support it
+        // (VUID-VkExportMemoryAllocateInfo-handleTypes-09860). Plain title memory (umem chunk.rs,
+        // the default): no external info at all.
         let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle);
-        let fmt_info = vk::PhysicalDeviceImageFormatInfo2::default()
+        let mut fmt_info = vk::PhysicalDeviceImageFormatInfo2::default()
             .format(fmt)
             .ty(vk::ImageType::TYPE_2D)
             .tiling(vk::ImageTiling::LINEAR)
             .usage(img_usage)
-            .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
-            .push_next(&mut ext_info);
+            .flags(vk::ImageCreateFlags::MUTABLE_FORMAT);
         let mut ext_props = vk::ExternalImageFormatProperties::default();
-        let mut props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
-        let ext_ok = unsafe { self.d.instance.get_physical_device_image_format_properties2(self.d.phys, &fmt_info, &mut props) }.is_ok()
-            && ext_props.external_memory_properties.compatible_handle_types.contains(handle);
+        let mut props = vk::ImageFormatProperties2::default();
+        if !handle.is_empty() {
+            fmt_info = fmt_info.push_next(&mut ext_info);
+            props = props.push_next(&mut ext_props);
+        }
+        let query = unsafe { self.d.instance.get_physical_device_image_format_properties2(self.d.phys, &fmt_info, &mut props) }.is_ok();
+        let ext_ok = query && (handle.is_empty() || ext_props.external_memory_properties.compatible_handle_types.contains(handle));
         if !ext_ok {
             self.tex_in_place.skips[13] += 1;
-            self.note("linear texture not in place: the driver offers no image of the exported handle type", || format!("{w}x{h} fmt {fmt:?}"));
+            self.note("linear texture not in place: the driver offers no such image (of the exported handle type)", || format!("{w}x{h} fmt {fmt:?} handle {handle:?}"));
             return Ok(None);
         }
         let mut ext_mem = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle);
+        // The contents are the title's, written outside this image. Exported memory: the image starts
+        // UNDEFINED (external images must, VUID-VkImageCreateInfo-pNext-01443) and is acquired from
+        // the external queue family in GENERAL. Plain memory: it starts PREINITIALIZED, the layout for
+        // linear host-written data, which a transition to GENERAL preserves per spec.
+        let initial = if handle.is_empty() { vk::ImageLayout::PREINITIALIZED } else { vk::ImageLayout::UNDEFINED };
         let ci = vk::ImageCreateInfo::default()
             .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
             .image_type(vk::ImageType::TYPE_2D)
@@ -254,9 +268,8 @@ impl VulkanBackend {
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::LINEAR)
             .usage(img_usage)
-            // An image with external handle types starts UNDEFINED (VUID-VkImageCreateInfo-pNext-01443).
-            .initial_layout(vk::ImageLayout::UNDEFINED)
-            .push_next(&mut ext_mem);
+            .initial_layout(initial);
+        let ci = if handle.is_empty() { ci } else { ci.push_next(&mut ext_mem) };
         unsafe {
             let Ok(image) = self.d.dev.create_image(&ci, None) else { self.tex_in_place.skips[15] += 1; return Ok(None) };
             let layout = self.d.dev.get_image_subresource_layout(image, vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, array_layer: 0 });
@@ -273,16 +286,15 @@ impl VulkanBackend {
                 self.d.dev.destroy_image(image, None);
                 return Ok(None);
             }
-            // The contents are the title's, written outside this image: acquired from the external
-            // queue family in GENERAL, the layout linear data is in (a transition from UNDEFINED would
-            // leave them undefined). No metadata on a linear image, so the driver does no work.
+            // `initial` above: acquired (exported memory) or transitioned from PREINITIALIZED (plain).
             let family = self.d.family;
+            let (old, src) = if handle.is_empty() { (vk::ImageLayout::PREINITIALIZED, family) } else { (vk::ImageLayout::GENERAL, vk::QUEUE_FAMILY_EXTERNAL) };
             let barrier = self.record_setup(|d, cb| {
                 let b = vk::ImageMemoryBarrier::default()
                     .image(image)
-                    .old_layout(vk::ImageLayout::GENERAL)
+                    .old_layout(old)
                     .new_layout(vk::ImageLayout::GENERAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                    .src_queue_family_index(src)
                     .dst_queue_family_index(family)
                     .dst_access_mask(vk::AccessFlags::MEMORY_READ)
                     .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1));
