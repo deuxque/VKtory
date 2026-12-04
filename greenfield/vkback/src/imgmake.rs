@@ -83,6 +83,9 @@ impl VulkanBackend {
             usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
         }
         let mut flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
+        if self.rtplace_needs_alias_bit(desc, is_depth) {
+            flags |= vk::ImageCreateFlags::ALIAS;
+        }
         if extended {
             flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
         }
@@ -111,8 +114,10 @@ impl VulkanBackend {
             let req = self.d.dev.get_image_memory_requirements(image);
             self.pf("img:   of which vkGetImageMemoryRequirements", tq);
             let tq = crate::tick::Tick::now();
-            // Stage 1 opt-in: bind eligible optimal color RTs in place over their umem VRAM chunk.
-            let in_place_rt = self.try_bind_rt_in_place(id, desc, is_depth, image, req, key)?;
+            // Stage 2A opt-in: bind eligible optimal color RTs & UAV color textures in place over umem VRAM.
+            let rt_bind = self.try_bind_rt_in_place(id, desc, is_depth, image, req, key)?;
+            let in_place_rt = matches!(rt_bind, crate::rtplace::BindOutcome::Bound { .. });
+            let skip_setup_transition = matches!(rt_bind, crate::rtplace::BindOutcome::Bound { deferred_init: true });
             let mem = if in_place_rt {
                 vk::DeviceMemory::null()
             } else {
@@ -146,23 +151,27 @@ impl VulkanBackend {
             let clear_color = vk::ClearColorValue::default();
             let clear_depth = vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 };
             // Live: the clear only for images no fill covers (a filled texture is all overwritten).
+            // Overlapping in-place RTs defer their initial UNDEFINED -> GENERAL until activation so
+            // creating an alias never clobbers an active alias's metadata.
             let live = self.live;
-            self.record_setup(|d, cb| {
-                let b = vk::ImageMemoryBarrier::default()
-                    .image(image)
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::GENERAL)
-                    .dst_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                    .subresource_range(range);
-                d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]);
-                if !live && !crate::fmt::is_bc(fmt) {
-                    if is_depth {
-                        d.dev.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &clear_depth, &[range]);
-                    } else {
-                        d.dev.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &clear_color, &[range]);
+            if !skip_setup_transition {
+                self.record_setup(|d, cb| {
+                    let b = vk::ImageMemoryBarrier::default()
+                        .image(image)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::GENERAL)
+                        .dst_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                        .subresource_range(range);
+                    d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]);
+                    if !live && !crate::fmt::is_bc(fmt) {
+                        if is_depth {
+                            d.dev.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &clear_depth, &[range]);
+                        } else {
+                            d.dev.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &clear_color, &[range]);
+                        }
                     }
-                }
-            })?;
+                })?;
+            }
             if !live && crate::fmt::is_bc(fmt) { self.clear_compressed(image, desc, mips, layers)?; }
             let _ = aspect;
             let img = Img { image, mem, desc: *desc, fmt, bpp, layers, mips, depth: is_depth, base };

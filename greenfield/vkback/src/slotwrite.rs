@@ -147,6 +147,7 @@ impl VulkanBackend {
             self.exact.read(index);
         }
         self.texback_read(index);
+        self.rtplace_uav_read(index);
     }
 
     /// `Backend::write_view`: slot `v.addr` shows the view its words resolved to.
@@ -536,6 +537,7 @@ impl VulkanBackend {
                 };
                 // Before `hold_new`: a slot held null now shows the image later without a write.
                 self.texback_slot(index, (!srv).then_some(resource));
+                self.rtplace_uav_slot(index, (!srv).then_some(resource));
                 // An image made while earlier batches may still run shows only once they ran
                 // (devlost-3, `hold_new`; victory-gpu show_new_later): null until then.
                 if self.hold_new(addr, index, im) {
@@ -639,6 +641,7 @@ impl VulkanBackend {
         if (prev & slotcache::FLAG_HOOK) != 0 || oob {
             self.twin_slots.remove(&index);
             self.texback_slot(index, None);
+            self.rtplace_uav_slot(index, None);
             self.exact.detach(index, self.serial + 1);
         }
         if (prev & slotcache::FLAG_IMAGE) != 0 || oob {
