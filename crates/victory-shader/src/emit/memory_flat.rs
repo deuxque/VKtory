@@ -66,6 +66,62 @@ fn plain_load(inst: &Inst) -> Option<(u8, i32, u8, u8)> {
     Some((*addr, i32::from(*offset), dwords(inst.name())?, *dst))
 }
 
+/// Groups 4-byte-aligned `(offset, dwords)` load parts into contiguous `1..=4`-dword
+/// chunks without over-reading gaps. Returns `(chunks, mapping)` where `mapping[p][k]`
+/// gives `(chunk_index, lane_in_chunk)` for dword `k` of `parts[p]`.
+fn coalesce_parts(parts: &[(i32, u8)]) -> (Vec<(i32, u8)>, Vec<Vec<(usize, usize)>>) {
+    let base = parts[0].0;
+    let aligned = parts.iter().all(|&(off, _)| (off - base).rem_euclid(4) == 0);
+    if !aligned {
+        let chunks = parts.to_vec();
+        let mapping = parts
+            .iter()
+            .enumerate()
+            .map(|(idx, &(_, n))| (0..usize::from(n)).map(|k| (idx, k)).collect())
+            .collect();
+        return (chunks, mapping);
+    }
+
+    let mut offs: Vec<i32> = Vec::new();
+    for &(off, n) in parts {
+        for k in 0..i32::from(n) {
+            offs.push(off + k * 4);
+        }
+    }
+    offs.sort_unstable();
+    offs.dedup();
+
+    let mut chunks: Vec<(i32, u8)> = Vec::new();
+    let mut i = 0;
+    while i < offs.len() {
+        let start = offs[i];
+        let mut len = 1u8;
+        while len < 4 && i + usize::from(len) < offs.len() && offs[i + usize::from(len)] == start + i32::from(len) * 4
+        {
+            len += 1;
+        }
+        chunks.push((start, len));
+        i += usize::from(len);
+    }
+
+    let mapping = parts
+        .iter()
+        .map(|&(off, n)| {
+            (0..i32::from(n))
+                .map(|k| {
+                    let target = off + k * 4;
+                    let cidx = chunks
+                        .partition_point(|&(c_off, c_n)| c_off + i32::from(c_n) * 4 <= target);
+                    let lane = ((target - chunks[cidx].0) / 4) as usize;
+                    (cidx, lane)
+                })
+                .collect()
+        })
+        .collect();
+
+    (chunks, mapping)
+}
+
 impl<'a> Lower<'a> {
     /// The loads by address that share the view of the one at `(b, i)`: it and the
     /// `global_load_*` right after it (only `s_nop` and waits between) that read the same values
@@ -131,11 +187,10 @@ impl<'a> Lower<'a> {
     }
 
     /// Loads of `n` dwords each at title address `lo`, `hi` plus `off`, for each `(off, n)` of
-    /// `parts`, through one view at the first part's address: every part at that byte plus its
-    /// offset's difference, all in one block; then, for each later part, the lanes whose address
-    /// lies in another slice than the first part's load it again through their own view (as
-    /// [`Self::memory`] per part does). `guard`: the lanes that run, for the past-the-window count.
-    /// Goes on in another block.
+    /// `parts`, through one view at the first coalesced chunk's address: contiguous 4-byte-aligned
+    /// parts are merged into up to 4-dword `rawBufferLoad`s without over-reading gaps, all under
+    /// `guard`; then, for each later chunk, lanes whose address lies in another 2 GiB slice than
+    /// the first chunk's reload it through their own view. Goes on in another block.
     pub(super) fn memory_loads(&mut self, lo: V, hi: V, parts: &[(i32, u8)], guard: Option<V>) -> Vec<Vec<V>> {
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
@@ -150,12 +205,14 @@ impl<'a> Lower<'a> {
                 })
                 .collect()
         };
-        let off0 = parts[0].0;
+        let (chunks, mapping) = coalesce_parts(parts);
+        let gate = self.begin_guarded(guard);
+        let off0 = chunks[0].0;
         let (lo0, hi0) = self.address_plus(lo, hi, off0);
-        let (h, byte) = self.memory(lo0, hi0, guard, false);
+        let (h, byte) = self.memory(lo0, hi0, None, false);
         self.memory_shared += parts.len() as u32 - 1;
-        let mut words = Vec::with_capacity(parts.len());
-        for &(off, n) in parts {
+        let mut chunk_words = Vec::with_capacity(chunks.len());
+        for &(off, n) in &chunks {
             let byte = match off - off0 {
                 0 => byte,
                 d => {
@@ -163,28 +220,42 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(self.cur, Bin::Add, byte, k)
                 }
             };
-            words.push(load(self, h, byte, n));
+            chunk_words.push(load(self, h, byte, n));
         }
-        let mask = self.s.m.i32((1 << FLAT_SLICE_BITS) - 1);
-        let within = self.s.m.bin(self.cur, Bin::And, lo0, mask);
-        for (k, &(off, n)) in parts.iter().enumerate().skip(1) {
-            let d = off - off0;
-            if d == 0 {
-                continue;
-            }
-            // Off the first part's slice: the byte in it is below 0 (wraps) or 2 GiB and up.
-            let c = self.cur;
-            let kd = self.s.m.i32(d as u32);
-            let at = self.s.m.bin(c, Bin::Add, within, kd);
+        if chunks.len() > 1 {
+            let mask = self.s.m.i32((1 << FLAT_SLICE_BITS) - 1);
+            let within = self.s.m.bin(self.cur, Bin::And, lo0, mask);
             let slice = self.s.m.i32(1 << FLAT_SLICE_BITS);
-            let off_page = self.s.m.cmp(c, pred::IUGE, at, slice);
-            let fix = self.begin_guarded(Some(off_page));
-            let (lo_k, hi_k) = self.address_plus(lo, hi, off);
-            let (h_k, byte_k) = self.memory(lo_k, hi_k, guard, false);
-            let own = load(self, h_k, byte_k, n);
-            let pairs: Vec<(V, V)> = own.into_iter().zip(words[k].iter().copied()).collect();
-            words[k] = self.end_guarded(fix, &pairs);
+            for (k, &(off, n)) in chunks.iter().enumerate().skip(1) {
+                let d = off - off0;
+                if d == 0 {
+                    continue;
+                }
+                // Off the first chunk's slice: the byte in it is below 0 (wraps) or 2 GiB and up.
+                let c = self.cur;
+                let kd = self.s.m.i32(d as u32);
+                let at = self.s.m.bin(c, Bin::Add, within, kd);
+                let off_page = self.s.m.cmp(c, pred::IUGE, at, slice);
+                let fix = self.begin_guarded(Some(off_page));
+                let (lo_k, hi_k) = self.address_plus(lo, hi, off);
+                let (h_k, byte_k) = self.memory(lo_k, hi_k, None, false);
+                let own = load(self, h_k, byte_k, n);
+                let pairs: Vec<(V, V)> = own.into_iter().zip(chunk_words[k].iter().copied()).collect();
+                chunk_words[k] = self.end_guarded(fix, &pairs);
+            }
         }
-        words
+        let zero = self.s.m.i32(0);
+        let mut flat_pairs = Vec::new();
+        for part_map in &mapping {
+            for &(cidx, lane) in part_map {
+                flat_pairs.push((chunk_words[cidx][lane], zero));
+            }
+        }
+        let flat = self.end_guarded(gate, &flat_pairs);
+        let mut iter = flat.into_iter();
+        parts
+            .iter()
+            .map(|&(_, n)| iter.by_ref().take(usize::from(n)).collect())
+            .collect()
     }
 }

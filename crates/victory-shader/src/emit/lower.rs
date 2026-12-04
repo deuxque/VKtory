@@ -108,6 +108,15 @@ pub(crate) struct Lowered {
     pub cmp_preds: Vec<u8>,
     #[cfg(test)]
     pub selects: usize,
+    /// Peak PHI count in any single emitted basic block.
+    #[cfg(test)]
+    pub max_block_phis: usize,
+    /// Total `dx.op.rawBufferLoad.*` calls in the emitted module.
+    #[cfg(test)]
+    pub raw_buffer_loads: usize,
+    /// `dx.op.createHandleFromHeap` calls in the entry block (block 0).
+    #[cfg(test)]
+    pub entry_heap_handles: usize,
     /// The host group's size where it is not the console's (two console lanes a thread).
     #[cfg(test)]
     pub host_threads: Option<[u32; 3]>,
@@ -2127,6 +2136,12 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             selects: self.s.m.select_count(),
             #[cfg(test)]
+            max_block_phis: self.s.m.max_block_phis(),
+            #[cfg(test)]
+            raw_buffer_loads: self.s.m.call_count("dx.op.rawBufferLoad."),
+            #[cfg(test)]
+            entry_heap_handles: self.s.m.block_call_count(0, "dx.op.createHandleFromHeap"),
+            #[cfg(test)]
             host_threads: self.s.host_threads,
             dxil: self.s.finish(),
             user_data,
@@ -3038,7 +3053,8 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
+            let gate = self.begin_guarded(guard);
+            let (h, byte) = self.memory(lo, hi, None, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -3049,10 +3065,15 @@ impl<'a> Lower<'a> {
                 139,
                 &[h, byte, iu, mask, align],
             );
+            let zero = self.s.m.i32(0);
+            let mut pairs = Vec::with_capacity(usize::from(n));
             for k in 0..n {
                 let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
-                self.write(inst, Reg::V(reg + k), x, guard);
+                pairs.push((self.as_int(x), zero));
+            }
+            let vals = self.end_guarded(gate, &pairs);
+            for (k, x) in vals.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
         }
