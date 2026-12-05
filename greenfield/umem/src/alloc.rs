@@ -79,6 +79,11 @@ impl Memory {
     pub(crate) unsafe fn free_piece(&self, st: &mut State, id: u32, off: u64, len: u64) {
         self.unbind_stale(st, id, off, off + len);
         let c = st.chunks.get_mut(&id).unwrap();
+        let end = off + len;
+        if c.pinned_spans.iter().any(|&(p_off, p_end)| crate::chunk::spans_overlap(off, end, p_off, p_end)) {
+            c.deferred_frees.push((off, len));
+            return;
+        }
         c.free.free(off, len);
         let empty = c.free.free_bytes() == c.size;
         let dedicated = c.dedicated;

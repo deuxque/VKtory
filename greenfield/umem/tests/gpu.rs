@@ -454,12 +454,60 @@ fn pinned_chunk_survives_free_until_unpinned() {
     let len = 12 * MIB;
     let addr = window(len);
     let blk = h.mem.commit(Kind::Vram, addr, len).unwrap();
-    let (_, _, run, _, kind, chunk_id) = h.mem.pin_memory(addr).expect("pin_memory");
+    let (_, off, run, _, kind, chunk_id, cpu_mapped) = h.mem.pin_memory(addr, len).expect("pin_memory");
     assert_eq!(kind, Kind::Vram);
     assert!(run >= len);
+    assert!(cpu_mapped);
     let before_freed = h.mem.stats().chunks_freed;
     h.mem.decommit(&blk).unwrap();
     assert_eq!(h.mem.stats().chunks_freed, before_freed, "pinned chunk must not be destroyed on decommit()");
-    h.mem.unpin_chunk(chunk_id);
+    h.mem.unpin_chunk(chunk_id, off, len);
     assert_eq!(h.mem.stats().chunks_freed, before_freed + 1, "deferred chunk must be destroyed once unpinned");
+}
+
+/// Decommitting a sub-range inside a non-empty pinned chunk must NOT hand that range back to a
+/// subsequent `commit()` while the pin is active; once `unpin_chunk` releases the span, the range
+/// returns to the chunk's free list and is reusable.
+#[test]
+fn pinned_span_blocks_freelist_reuse_until_unpinned() {
+    let h = harness(small_cfg());
+    // Suballocated pieces (<= small_cfg().chunk_size / 2 = 4 MiB) share one non-dedicated chunk.
+    let len = 2 * MIB;
+    let a1 = window(len);
+    let a2 = window(len);
+    let a3 = window(len);
+    let a4 = window(len);
+    let b1 = h.mem.commit(Kind::Vram, a1, len).unwrap();
+    let _b2 = h.mem.commit(Kind::Vram, a2, len).unwrap();
+    let (_, off1, run1, _, kind1, chunk1, cpu1) = h.mem.pin_memory(a1, len).expect("pin_memory b1");
+    assert_eq!(kind1, Kind::Vram);
+    assert!(run1 >= len);
+    assert!(cpu1);
+    let (_, _, _, _, _, chunk2, _) = h.mem.pin_memory(a2, len).expect("pin_memory b2");
+    assert_eq!(chunk1, chunk2, "both 2 MiB pieces should live in the same 8 MiB chunk");
+    h.mem.unpin_chunk(chunk2, h.mem.memory_of(a2).unwrap().1, len);
+
+    // Decommit b1 while its span [off1, off1 + len) is still pinned.
+    h.mem.decommit(&b1).unwrap();
+
+    // A subsequent commit must NOT receive the pinned span [off1, off1 + len) inside chunk1.
+    let b3 = h.mem.commit(Kind::Vram, a3, len).unwrap();
+    let (_, off3, _, _) = h.mem.memory_of(a3).expect("memory_of b3");
+    let (_, _, _, _, _, chunk3, _) = h.mem.pin_memory(a3, len).expect("pin_memory b3");
+    h.mem.unpin_chunk(chunk3, off3, len);
+    assert!(
+        chunk3 != chunk1 || off3 >= off1 + len || off3 + len <= off1,
+        "commit() reused pinned span ({chunk1}, {off1:#x}..{:#x}) while pin was active (got chunk {chunk3}, {off3:#x})",
+        off1 + len
+    );
+
+    // Unpinning releases the deferred free back to chunk1's free list; a later commit can reuse it.
+    h.mem.unpin_chunk(chunk1, off1, len);
+    let b4 = h.mem.commit(Kind::Vram, a4, len).unwrap();
+    let (_, off4, _, _) = h.mem.memory_of(a4).expect("memory_of b4");
+    assert_eq!(off4, off1, "unpinned span should return to chunk's free list and be reusable");
+
+    h.mem.decommit(&b3).unwrap();
+    h.mem.decommit(&b4).unwrap();
+    h.mem.decommit(&_b2).unwrap();
 }

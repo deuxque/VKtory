@@ -28,7 +28,7 @@ pub(crate) struct InPlace {
 }
 
 impl VulkanBackend {
-    pub(crate) fn make_image(&mut self, desc: &ResourceDesc, id: u64, key: Option<frame::texture::TexKey>) -> Result<Img, String> {
+    pub(crate) fn make_image(&mut self, desc: &ResourceDesc, id: u64, key: Option<frame::texture::TexKey>, addr: Option<u64>) -> Result<Img, String> {
         // Past the VRAM line, a texture filled from title memory goes to GTT (`texture_place`, srclife.rs); taken here
         // so no other image takes it.
         let gtt_wanted = std::mem::take(&mut self.life.next_in_gtt);
@@ -115,7 +115,7 @@ impl VulkanBackend {
             self.pf("img:   of which vkGetImageMemoryRequirements", tq);
             let tq = crate::tick::Tick::now();
             // Stage 2A opt-in: bind eligible optimal color RTs & UAV color textures in place over umem VRAM.
-            let rt_bind = self.try_bind_rt_in_place(id, desc, is_depth, image, req, key)?;
+            let rt_bind = self.try_bind_rt_in_place(id, desc, is_depth, image, req, key, addr)?;
             let in_place_rt = matches!(rt_bind, crate::rtplace::BindOutcome::Bound { .. });
             let skip_setup_transition = matches!(rt_bind, crate::rtplace::BindOutcome::Bound { deferred_init: true });
             let mem = if in_place_rt {

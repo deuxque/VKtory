@@ -50,7 +50,7 @@ impl VulkanBackend {
         if !force && self.texture_place() == crate::srclife::Place::None {
             return Ensured::NoRoom;
         }
-        match self.make_image(&d, id, Some(k)) {
+        match self.make_image(&d, id, Some(k), None) {
             Ok(i) => {
                 self.image_made(id, i);
                 self.lazy.remove(&id);
