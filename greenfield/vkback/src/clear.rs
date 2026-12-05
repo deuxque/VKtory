@@ -101,6 +101,9 @@ impl crate::VulkanBackend {
     pub(crate) fn clear_color(&mut self, t: TargetRef, color: [f32; 4], rects: &[frame::d3d::Rect]) {
         let Some(cb) = self.cb else { return };
         self.clear_att = Some(t.resource);
+        if rects.is_empty() {
+            self.rtplace_activate(t.resource);
+        }
         let cb = self.pre_op(cb, "op: clear");
         if !self.touched.contains(&t.resource) {
             self.touched.push(t.resource);
@@ -139,6 +142,9 @@ impl crate::VulkanBackend {
         self.depth_written(t.resource, [flags & 1 != 0, flags & 2 != 0]);
         let Some(cb) = self.cb else { return };
         self.clear_att = Some(t.resource);
+        if rects.is_empty() {
+            self.rtplace_activate(t.resource);
+        }
         let cb = self.pre_op(cb, "op: clear");
         if !self.touched.contains(&t.resource) {
             self.touched.push(t.resource);

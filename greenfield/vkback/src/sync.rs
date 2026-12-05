@@ -133,8 +133,10 @@ impl VulkanBackend {
             "op: clear" => self.clear_att.take().into_iter().collect(),
             _ => vec![],
         };
-        self.flush_rtplace_discards(cb);
+        // Note uses BEFORE flushing discards so any defensive UNDEFINED -> GENERAL barrier queued
+        // here is emitted outside any render pass and before the current op executes.
         self.rtplace_note_uses(&atts);
+        self.flush_rtplace_discards(cb);
         let continuing = class == "op: draw" && self.same_pass();
         if continuing {
             // Same pass: Vulkan keeps primitive order for attachment writes, as D3D12 does.

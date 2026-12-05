@@ -3374,7 +3374,7 @@ impl Backend for VulkanBackend {
             B::Transition { before, after, .. } if read_only(before) && read_only(after) => false,
             _ => true,
         });
-        self.sync_stats.title_barriers += 1; self.tlcap_barrier(b);
+        self.sync_stats.title_barriers += 1; self.tlcap_barrier(b); self.rtplace_legacy_barriers(b);
         if needed {
             self.need_barrier = true;
         } else {
@@ -3669,6 +3669,7 @@ impl Backend for VulkanBackend {
             return;
         }
         let Some(cb) = self.cb else { return };
+        self.rtplace_activate(dst);
         let cb = self.pre_op(cb, "op: copy");
         if let (Some(&(db, dsz)), Some(&(sb, ssz))) = (self.buffers.get(&dst), self.buffers.get(&src)) {
             self.copy_memory_range(cb, db, sb, dsz.min(ssz));
@@ -3812,6 +3813,7 @@ impl Backend for VulkanBackend {
         self.gpu_wrote(dst);
         self.twin_copy_use(dst, src);
         let Some(cb) = self.cb else { return };
+        self.rtplace_activate(dst);
         let cb = self.pre_op(cb, "op: copy");
         let (Some(&d), Some(&s)) = (self.images.get(&dst), self.images.get(&src)) else {
             self.fail("resolve of unknown resources", || format!("{dst:#x} <- {src:#x}"));

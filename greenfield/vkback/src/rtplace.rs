@@ -1,13 +1,20 @@
-//! Stage 1: opt-in in-place binding of eligible optimal color render targets over their `umem`
-//! title memory (`VKB_RT_IN_PLACE=1`, default off).
+//! Stage 2A: opt-in in-place binding of eligible optimal color render targets and UAV color
+//! textures over their `umem` VRAM chunks (`VKB_RT_IN_PLACE=1`, default off).
 //!
 //! Only active when `umem` uses plain unexported DRM-mapped chunks (`chunk_handle().is_empty()`), so
-//! RADV enables DCC without requiring dedicated allocations. Every bound in-place RT pins its
+//! RADV enables DCC without requiring dedicated allocations. Every bound in-place image pins its
 //! backing `umem` chunk (`umem::Memory::pin_memory`) until the `VkImage` is destroyed after GPU
-//! retirement (`retire()` -> `rtplace_freed()`). Enhanced `TextureBarrier`s with
-//! `LayoutBefore == UNDEFINED` (`u32::MAX`) or `DISCARD` (`flags & 1 != 0`) emit a real
-//! `oldLayout = UNDEFINED -> GENERAL` `vk::ImageMemoryBarrier2` so RADV re-initializes metadata on
-//! aliased pages.
+//! retirement (`retire()` -> `rtplace_freed()`).
+//!
+//! Aliasing & layout state machine (vkd3d-proton model):
+//! - Creation over an overlapping live/retired-in-flight physical span (`pinned`) skips the
+//!   creation-time `UNDEFINED -> GENERAL` barrier (`RtState::Uninitialized`) to avoid clobbering an
+//!   active alias's metadata.
+//! - Enhanced `barrier_groups` `TextureBarrier` with `LayoutBefore == UNDEFINED` (`u32::MAX`) or
+//!   `DISCARD` (`flags & 1 != 0`) queues `UNDEFINED -> GENERAL` (`discard_barriers`).
+//! - Legacy `ResBarrier::Aliasing { before, after }`: `after != 0` activates `after` immediately;
+//!   wildcard `after == 0` marks overlapping live aliases `PendingAliasDiscard` until activated by
+//!   full clear, `CopyResource`, or defensive first-use (`note_uses` / UAV `slot_read`).
 
 use crate::*;
 
@@ -16,12 +23,12 @@ pub(crate) const D3D12_LAYOUT_UNDEFINED: u32 = u32::MAX;
 /// `D3D12_TEXTURE_BARRIER_FLAG_DISCARD` (`0x1`).
 pub(crate) const D3D12_TEXTURE_BARRIER_DISCARD: u32 = 1;
 
-/// Why an eligible color target was not bound in place (diagnostics).
+/// Why a candidate GPU-written color texture was not bound in place (diagnostics).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SkipReason {
     Disabled = 0,
     ExportedChunks = 1,
-    NotColorRt = 2,
+    NotColorGpu = 2,
     MultiSample = 3,
     TexBack = 4,
     NoAddress = 5,
@@ -30,7 +37,52 @@ pub(crate) enum SkipReason {
     RunAlignOrMemType = 8,
 }
 
-/// Pure eligibility check for Stage 1 color RTs (independent of Vulkan/umem handles for unit testing).
+const SKIP_NAMES: [&str; 9] = [
+    "disabled",
+    "exported",
+    "not_color_gpu",
+    "msaa",
+    "texback",
+    "no_addr",
+    "size",
+    "not_vram",
+    "run_align",
+];
+
+/// Outcome of attempting to bind an image in place over `umem` VRAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BindOutcome {
+    Fallback,
+    /// Bound in place. `deferred_init == true` means another live/in-flight image overlaps the
+    /// physical span, so the caller must skip `record_setup`'s initial `UNDEFINED -> GENERAL`.
+    Bound { deferred_init: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RtState {
+    Uninitialized,
+    PendingAliasDiscard,
+    Initialized,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PinnedRt {
+    chunk_id: u32,
+    off: u64,
+    end: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RtEntry {
+    image: vk::Image,
+    aspect: vk::ImageAspectFlags,
+    chunk_id: u32,
+    off: u64,
+    end: u64,
+    state: RtState,
+}
+
+/// Pure eligibility check for Stage 2A color RTs & UAV color textures (`flags & 5 != 0`, non-depth).
 pub(crate) fn check_desc_eligible(enabled: bool, plain_chunks: bool, desc: &ResourceDesc, is_depth: bool, texback: bool) -> Result<(), SkipReason> {
     if !enabled {
         return Err(SkipReason::Disabled);
@@ -38,9 +90,9 @@ pub(crate) fn check_desc_eligible(enabled: bool, plain_chunks: bool, desc: &Reso
     if !plain_chunks {
         return Err(SkipReason::ExportedChunks);
     }
-    // Color RT only (flag 1 set, depth flag 2 clear, not a depth format).
-    if desc.flags & 1 == 0 || desc.flags & 2 != 0 || is_depth {
-        return Err(SkipReason::NotColorRt);
+    // Color RT (flag 1) or UAV color texture (flag 4); depth (flag 2 or depth format) excluded.
+    if desc.flags & 5 == 0 || desc.flags & 2 != 0 || is_depth {
+        return Err(SkipReason::NotColorGpu);
     }
     if desc.samples > 1 {
         return Err(SkipReason::MultiSample);
@@ -51,7 +103,7 @@ pub(crate) fn check_desc_eligible(enabled: bool, plain_chunks: bool, desc: &Reso
     Ok(())
 }
 
-/// Pure memory-fit check for Stage 1 color RTs (VRAM chunk, single-chunk run, alignment, mem_type_bits).
+/// Pure memory-fit check for Stage 2A color targets (VRAM chunk, single-chunk run, alignment, mem_type_bits).
 pub(crate) fn check_mem_fit(
     kind: umem::Kind,
     mem_ty: u32,
@@ -77,26 +129,36 @@ pub(crate) fn barrier_needs_discard(layout_before: u32, flags: u32) -> bool {
     layout_before == D3D12_LAYOUT_UNDEFINED || (flags & D3D12_TEXTURE_BARRIER_DISCARD) != 0
 }
 
+fn spans_overlap(a_chunk: u32, a_off: u64, a_end: u64, b_chunk: u32, b_off: u64, b_end: u64) -> bool {
+    a_chunk == b_chunk && a_off < b_end && b_off < a_end
+}
+
 #[derive(Default)]
 pub(crate) struct RtPlace {
     pub(crate) enabled: bool,
     /// Title address stashed by `create_object` right before calling `make_image`.
     pub(crate) next_addr: Option<u64>,
-    /// Live / retired-in-flight in-place RT image -> `(umem_chunk_id, req_size)`.
-    pinned: HashMap<vk::Image, (u32, u64)>,
-    /// D3D12 resource id -> `(vk::Image, aspect, transitioned_or_used)`.
-    by_id: HashMap<u64, (vk::Image, vk::ImageAspectFlags, bool)>,
-    /// Queued `UNDEFINED -> GENERAL` transitions from `barrier_groups`, flushed before the next op.
+    /// Live, `kept_shown`, and retired-in-flight in-place image -> physical span & pinned chunk.
+    pinned: HashMap<vk::Image, PinnedRt>,
+    /// Live D3D12 resource id -> image, span, and layout initialization state.
+    by_id: HashMap<u64, RtEntry>,
+    /// Descriptor slot index -> live in-place resource id for UAV slots (ensures UAV writes
+    /// never hit an `Uninitialized` or `PendingAliasDiscard` image).
+    uav_slots: fx::FxMap<u32, u64>,
+    /// Queued `UNDEFINED -> GENERAL` transitions, flushed outside any render pass before the next op.
     pending_discard: Vec<(vk::Image, vk::ImageAspectFlags)>,
     pub(crate) made: u64,
     pub(crate) made_bytes: u64,
+    pub(crate) deferred_init: u64,
     pub(crate) discard_barriers: u64,
+    pub(crate) alias_activate_barriers: u64,
     pub(crate) first_use_no_transition: u64,
     pub(crate) skips: [u64; 9],
 }
 
 impl RtPlace {
-    /// `VKB_RT_IN_PLACE` (ab, default 0): 1 = bind eligible optimal color RTs in place over `umem` VRAM.
+    /// `VKB_RT_IN_PLACE` (ab, default 0): 1 = bind eligible optimal color RTs & UAV color textures
+    /// in place over `umem` VRAM.
     pub(crate) fn new() -> Self {
         let enabled = crate::envc!("VKB_RT_IN_PLACE").is_ok_and(|v| v.trim() == "1");
         Self { enabled, ..Default::default() }
@@ -104,10 +166,24 @@ impl RtPlace {
 
     pub(crate) fn gone_id(&mut self, id: u64) {
         self.by_id.remove(&id);
+        if !self.uav_slots.is_empty() {
+            self.uav_slots.retain(|_, v| *v != id);
+        }
+    }
+
+    /// True if any live, `kept_shown`, or retired-in-flight in-place image overlaps `(chunk_id, off..end)`.
+    pub(crate) fn overlaps_live(&self, chunk_id: u32, off: u64, end: u64) -> bool {
+        self.pinned.values().any(|p| spans_overlap(p.chunk_id, p.off, p.end, chunk_id, off, end))
+    }
+
+    fn queue_discard(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags) {
+        if !self.pending_discard.iter().any(|&(i, _)| i == image) {
+            self.pending_discard.push((image, aspect));
+        }
     }
 
     /// Processes enhanced `barrier_groups` and queues `UNDEFINED -> GENERAL` transitions for any
-    /// matching in-place RT with `LayoutBefore == UNDEFINED` or `DISCARD`.
+    /// matching in-place target with `LayoutBefore == UNDEFINED` or `DISCARD`.
     pub(crate) fn on_barrier_groups(&mut self, groups: &[frame::d3d::BarrierGroup]) {
         if self.by_id.is_empty() {
             return;
@@ -116,29 +192,76 @@ impl RtPlace {
             for b in &g.barriers {
                 if let frame::d3d::GroupBarrier::Texture { resource, layout, flags, .. } = *b
                     && barrier_needs_discard(layout[0], flags)
-                    && let Some(&mut (img, aspect, ref mut seen)) = self.by_id.get_mut(&resource)
+                    && let Some(e) = self.by_id.get_mut(&resource)
                 {
-                    *seen = true;
-                    if !self.pending_discard.iter().any(|&(i, _)| i == img) {
-                        self.pending_discard.push((img, aspect));
-                    }
+                    let (img, aspect) = (e.image, e.aspect);
+                    e.state = RtState::Initialized;
+                    self.queue_discard(img, aspect);
                     self.discard_barriers += 1;
                 }
             }
         }
     }
 
-    /// Records first-use diagnostic when an in-place RT is used as an attachment before any
-    /// `barrier_groups` `UNDEFINED`/`DISCARD` transition was observed for it.
+    /// Processes legacy `ResBarrier::Aliasing { before, after }`:
+    /// - `after != 0`: immediately queues `UNDEFINED -> GENERAL` for `after` (handles RTV & UAV).
+    /// - `after == 0` (wildcard): marks overlapping live aliases `PendingAliasDiscard`.
+    pub(crate) fn on_legacy_barriers(&mut self, barriers: &[frame::d3d::ResBarrier]) {
+        if self.by_id.is_empty() {
+            return;
+        }
+        for b in barriers {
+            let frame::d3d::ResBarrier::Aliasing { before, after } = *b else { continue };
+            if after != 0 {
+                if let Some(e) = self.by_id.get_mut(&after) {
+                    let (img, aspect) = (e.image, e.aspect);
+                    e.state = RtState::Initialized;
+                    self.queue_discard(img, aspect);
+                    self.alias_activate_barriers += 1;
+                }
+            } else if before != 0
+                && let Some(src) = self.by_id.get(&before).copied()
+            {
+                for (&id, e) in &mut self.by_id {
+                    if id != before && spans_overlap(src.chunk_id, src.off, src.end, e.chunk_id, e.off, e.end) {
+                        e.state = RtState::PendingAliasDiscard;
+                    }
+                }
+            } else {
+                for e in self.by_id.values_mut() {
+                    e.state = RtState::PendingAliasDiscard;
+                }
+            }
+        }
+    }
+
+    /// Activates an in-place target before a full-subresource clear or `CopyResource` if it is
+    /// `Uninitialized` or `PendingAliasDiscard`.
+    pub(crate) fn activate(&mut self, id: u64) {
+        if let Some(e) = self.by_id.get_mut(&id)
+            && e.state != RtState::Initialized
+        {
+            let (img, aspect) = (e.image, e.aspect);
+            e.state = RtState::Initialized;
+            self.queue_discard(img, aspect);
+            self.alias_activate_barriers += 1;
+        }
+    }
+
+    /// Defensive first-use check before an op uses `ids` as attachments (or a UAV slot is read):
+    /// if still `Uninitialized` or `PendingAliasDiscard`, increments `first_use_no_transition`,
+    /// queues a defensive `UNDEFINED -> GENERAL` barrier, and marks `Initialized`.
     pub(crate) fn note_uses(&mut self, ids: &[u64]) {
         if self.by_id.is_empty() {
             return;
         }
         for &id in ids {
-            if let Some(&mut (_, _, ref mut seen)) = self.by_id.get_mut(&id)
-                && !*seen
+            if let Some(e) = self.by_id.get_mut(&id)
+                && e.state != RtState::Initialized
             {
-                *seen = true;
+                let (img, aspect) = (e.image, e.aspect);
+                e.state = RtState::Initialized;
+                self.queue_discard(img, aspect);
                 self.first_use_no_transition += 1;
             }
         }
@@ -148,21 +271,33 @@ impl RtPlace {
         if !self.enabled {
             return String::new();
         }
+        let skips: Vec<String> = SKIP_NAMES
+            .iter()
+            .zip(self.skips)
+            .filter(|(_, n)| *n != 0)
+            .map(|(name, n)| format!("{name} {n}"))
+            .collect();
+        let skip_str = if skips.is_empty() { String::new() } else { format!(", skips [{}]", skips.join(", ")) };
         format!(
-            "; rt_in_place: made {} ({} MB), pinned {}, discard_barriers {}, first_use_no_transition {}",
+            "; rt_in_place: made {} ({} MB), pinned {}, deferred_init {}, discard_barriers {}, alias_activate_barriers {}, first_use_no_transition {}{skip_str}",
             self.made,
             self.made_bytes >> 20,
             self.pinned.len(),
+            self.deferred_init,
             self.discard_barriers,
+            self.alias_activate_barriers,
             self.first_use_no_transition
         )
     }
 }
 
 impl VulkanBackend {
-    /// Attempts to bind an optimal color RT `image` directly over its `umem` VRAM chunk.
-    /// Returns `Ok(true)` if bound in place (caller must NOT allocate arena/own memory and must
-    /// skip initial clear), or `Ok(false)` to fall back to the arena.
+    /// Whether `make_image` should set `VK_IMAGE_CREATE_ALIAS_BIT` on this image.
+    pub(crate) fn rtplace_needs_alias_bit(&self, desc: &ResourceDesc, is_depth: bool) -> bool {
+        self.live && self.rtplace.enabled && desc.flags & 5 != 0 && desc.flags & 2 == 0 && !is_depth
+    }
+
+    /// Attempts to bind an optimal color RT or UAV color texture directly over its `umem` VRAM chunk.
     pub(crate) unsafe fn try_bind_rt_in_place(
         &mut self,
         id: u64,
@@ -171,60 +306,101 @@ impl VulkanBackend {
         image: vk::Image,
         req: vk::MemoryRequirements,
         key: Option<frame::texture::TexKey>,
-    ) -> Result<bool, String> {
+    ) -> Result<BindOutcome, String> {
         let addr = self.rtplace.next_addr.take().or(match key {
             Some(frame::texture::TexKey::Placed { address, .. }) => Some(address),
             _ => None,
         });
         if !self.live {
-            return Ok(false);
+            return Ok(BindOutcome::Fallback);
         }
         let plain_chunks = self.tm.as_ref().is_some_and(|t| t.m.chunk_handle().is_empty());
         if let Err(r) = check_desc_eligible(self.rtplace.enabled, plain_chunks, desc, is_depth, crate::texback::is_wanted(desc)) {
-            if self.rtplace.enabled && desc.flags & 1 != 0 {
+            if self.rtplace.enabled && desc.flags & 5 != 0 && desc.flags & 2 == 0 {
                 self.rtplace.skips[r as usize] += 1;
             }
-            return Ok(false);
+            return Ok(BindOutcome::Fallback);
         }
         let Some(address) = addr.filter(|&a| a != 0) else {
             self.rtplace.skips[SkipReason::NoAddress as usize] += 1;
-            return Ok(false);
+            return Ok(BindOutcome::Fallback);
         };
         let title_size = frame::texture::console_layout(desc).map(|l| l.size);
         let Some(tm) = self.tm.as_ref() else {
             self.rtplace.skips[SkipReason::NotVramOrUnmapped as usize] += 1;
-            return Ok(false);
+            return Ok(BindOutcome::Fallback);
         };
         let Some((mem, off, run, mem_ty, kind, chunk_id)) = tm.m.pin_memory(address as usize) else {
             self.rtplace.skips[SkipReason::NotVramOrUnmapped as usize] += 1;
-            return Ok(false);
+            return Ok(BindOutcome::Fallback);
         };
         if let Err(r) = check_mem_fit(kind, mem_ty, off, run, req, title_size) {
             tm.m.unpin_chunk(chunk_id);
             self.rtplace.skips[r as usize] += 1;
-            return Ok(false);
+            return Ok(BindOutcome::Fallback);
         }
         if unsafe { self.d.dev.bind_image_memory(image, mem, off) }.is_err() {
             tm.m.unpin_chunk(chunk_id);
             self.rtplace.skips[SkipReason::RunAlignOrMemType as usize] += 1;
-            return Ok(false);
+            return Ok(BindOutcome::Fallback);
         }
-        self.rtplace.pinned.insert(image, (chunk_id, req.size));
-        self.rtplace.by_id.insert(id, (image, vk::ImageAspectFlags::COLOR, false));
+        let end = off + req.size;
+        let deferred_init = self.rtplace.overlaps_live(chunk_id, off, end);
+        let state = if deferred_init {
+            self.rtplace.deferred_init += 1;
+            RtState::Uninitialized
+        } else {
+            RtState::Initialized
+        };
+        self.rtplace.pinned.insert(image, PinnedRt { chunk_id, off, end });
+        self.rtplace.by_id.insert(id, RtEntry { image, aspect: vk::ImageAspectFlags::COLOR, chunk_id, off, end, state });
         self.rtplace.made += 1;
         self.rtplace.made_bytes += req.size;
-        Ok(true)
+        Ok(BindOutcome::Bound { deferred_init })
     }
 
     pub(crate) fn rtplace_barrier_groups(&mut self, groups: &[frame::d3d::BarrierGroup]) {
         self.rtplace.on_barrier_groups(groups);
     }
 
+    pub(crate) fn rtplace_legacy_barriers(&mut self, barriers: &[frame::d3d::ResBarrier]) {
+        self.rtplace.on_legacy_barriers(barriers);
+    }
+
+    pub(crate) fn rtplace_activate(&mut self, id: u64) {
+        self.rtplace.activate(id);
+    }
+
     pub(crate) fn rtplace_note_uses(&mut self, ids: &[u64]) {
         self.rtplace.note_uses(ids);
     }
 
-    /// Emits queued `UNDEFINED -> GENERAL` barriers for in-place RTs outside any render pass.
+    /// Tracks UAV descriptor slots pointing at live in-place images so `slot_read_at` activates
+    /// `Uninitialized` / `PendingAliasDiscard` UAV images before a compute dispatch writes them.
+    pub(crate) fn rtplace_uav_slot(&mut self, index: u32, uav: Option<u64>) {
+        if !self.rtplace.enabled {
+            return;
+        }
+        match uav.filter(|id| self.rtplace.by_id.contains_key(id)) {
+            Some(id) => {
+                self.rtplace.uav_slots.insert(index, id);
+                self.slot_flags.set(index, slotcache::FLAG_HOOK);
+            }
+            None => {
+                if !self.rtplace.uav_slots.is_empty() {
+                    self.rtplace.uav_slots.remove(&index);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn rtplace_uav_read(&mut self, index: u32) {
+        if let Some(&id) = self.rtplace.uav_slots.get(&index) {
+            self.rtplace.note_uses(&[id]);
+        }
+    }
+
+    /// Emits queued `UNDEFINED -> GENERAL` barriers for in-place targets outside any render pass.
     pub(crate) fn flush_rtplace_discards(&mut self, cb: vk::CommandBuffer) {
         if self.rtplace.pending_discard.is_empty() {
             return;
@@ -257,23 +433,24 @@ impl VulkanBackend {
 
     /// Unpins the backing `umem` chunk after `vkDestroyImage` has run past GPU retirement.
     pub(crate) fn rtplace_freed(&mut self, image: vk::Image) {
-        if let Some((chunk_id, _)) = self.rtplace.pinned.remove(&image)
+        if let Some(p) = self.rtplace.pinned.remove(&image)
             && let Some(tm) = self.tm.as_ref()
         {
-            tm.m.unpin_chunk(chunk_id);
+            tm.m.unpin_chunk(p.chunk_id);
         }
     }
 
     /// Teardown: unpins any remaining chunks before `self.tm` drops.
     pub(crate) fn rtplace_clear(&mut self) {
         if let Some(tm) = self.tm.as_ref() {
-            for (_, (chunk_id, _)) in self.rtplace.pinned.drain() {
-                tm.m.unpin_chunk(chunk_id);
+            for (_, p) in self.rtplace.pinned.drain() {
+                tm.m.unpin_chunk(p.chunk_id);
             }
         } else {
             self.rtplace.pinned.clear();
         }
         self.rtplace.by_id.clear();
+        self.rtplace.uav_slots.clear();
         self.rtplace.pending_discard.clear();
     }
 
@@ -285,6 +462,7 @@ impl VulkanBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ash::vk::Handle as _;
 
     fn color_desc(flags: u32, samples: u32) -> ResourceDesc {
         ResourceDesc {
@@ -302,17 +480,27 @@ mod tests {
         }
     }
 
+    fn insert_rt(rp: &mut RtPlace, id: u64, raw_img: u64, chunk_id: u32, off: u64, end: u64, state: RtState) {
+        let img = vk::Image::from_raw(raw_img);
+        rp.pinned.insert(img, PinnedRt { chunk_id, off, end });
+        rp.by_id.insert(id, RtEntry { image: img, aspect: vk::ImageAspectFlags::COLOR, chunk_id, off, end, state });
+    }
+
     #[test]
-    fn eligibility_enforces_stage1_predicates() {
-        let ok_desc = color_desc(1, 1);
-        assert_eq!(check_desc_eligible(false, true, &ok_desc, false, false), Err(SkipReason::Disabled));
-        assert_eq!(check_desc_eligible(true, false, &ok_desc, false, false), Err(SkipReason::ExportedChunks));
-        assert_eq!(check_desc_eligible(true, true, &color_desc(0, 1), false, false), Err(SkipReason::NotColorRt));
-        assert_eq!(check_desc_eligible(true, true, &color_desc(3, 1), false, false), Err(SkipReason::NotColorRt));
-        assert_eq!(check_desc_eligible(true, true, &ok_desc, true, false), Err(SkipReason::NotColorRt));
+    fn eligibility_enforces_stage2a_predicates_including_uav() {
+        let rt_desc = color_desc(1, 1);
+        let uav_desc = color_desc(4, 1);
+        assert_eq!(check_desc_eligible(false, true, &rt_desc, false, false), Err(SkipReason::Disabled));
+        assert_eq!(check_desc_eligible(true, false, &rt_desc, false, false), Err(SkipReason::ExportedChunks));
+        assert_eq!(check_desc_eligible(true, true, &color_desc(0, 1), false, false), Err(SkipReason::NotColorGpu));
+        assert_eq!(check_desc_eligible(true, true, &color_desc(2, 1), false, false), Err(SkipReason::NotColorGpu));
+        assert_eq!(check_desc_eligible(true, true, &color_desc(3, 1), false, false), Err(SkipReason::NotColorGpu));
+        assert_eq!(check_desc_eligible(true, true, &color_desc(6, 1), false, false), Err(SkipReason::NotColorGpu));
+        assert_eq!(check_desc_eligible(true, true, &rt_desc, true, false), Err(SkipReason::NotColorGpu));
         assert_eq!(check_desc_eligible(true, true, &color_desc(1, 4), false, false), Err(SkipReason::MultiSample));
-        assert_eq!(check_desc_eligible(true, true, &ok_desc, false, true), Err(SkipReason::TexBack));
-        assert_eq!(check_desc_eligible(true, true, &ok_desc, false, false), Ok(()));
+        assert_eq!(check_desc_eligible(true, true, &rt_desc, false, true), Err(SkipReason::TexBack));
+        assert_eq!(check_desc_eligible(true, true, &rt_desc, false, false), Ok(()));
+        assert_eq!(check_desc_eligible(true, true, &uav_desc, false, false), Ok(()));
     }
 
     #[test]
@@ -328,51 +516,65 @@ mod tests {
     }
 
     #[test]
-    fn barrier_groups_queues_discard_and_tracks_first_use() {
-        use ash::vk::Handle as _;
+    fn overlaps_live_catches_active_and_retired_in_flight_spans() {
         let mut rp = RtPlace { enabled: true, ..Default::default() };
-        let img1 = vk::Image::from_raw(0x101);
-        let img2 = vk::Image::from_raw(0x102);
-        rp.by_id.insert(1, (img1, vk::ImageAspectFlags::COLOR, false));
-        rp.by_id.insert(2, (img2, vk::ImageAspectFlags::COLOR, false));
+        insert_rt(&mut rp, 1, 0x101, 7, 0x10000, 0x30000, RtState::Initialized);
+        assert!(rp.overlaps_live(7, 0x20000, 0x40000));
+        assert!(!rp.overlaps_live(7, 0x30000, 0x40000));
+        assert!(!rp.overlaps_live(8, 0x10000, 0x30000));
 
-        // Non-discard barrier on id 1 queues nothing.
-        let g_noop = [frame::d3d::BarrierGroup {
-            kind: 1,
-            barriers: vec![frame::d3d::GroupBarrier::Texture {
-                resource: 1,
-                sync: [0, 0],
-                access: [0, 0],
-                layout: [0, 1],
-                subresources: [0; 6],
-                flags: 0,
-            }],
-        }];
-        rp.on_barrier_groups(&g_noop);
-        assert!(rp.pending_discard.is_empty());
-        assert_eq!(rp.discard_barriers, 0);
+        // After `gone_id`, the image is retired-in-flight (still in `pinned`): overlap must still be detected!
+        rp.gone_id(1);
+        assert!(rp.overlaps_live(7, 0x20000, 0x40000));
 
-        // LayoutBefore == UNDEFINED on id 1 queues discard and marks seen.
-        let g_undef = [frame::d3d::BarrierGroup {
-            kind: 1,
-            barriers: vec![frame::d3d::GroupBarrier::Texture {
-                resource: 1,
-                sync: [0, 0],
-                access: [0, 0],
-                layout: [D3D12_LAYOUT_UNDEFINED, 1],
-                subresources: [0; 6],
-                flags: 0,
-            }],
-        }];
-        rp.on_barrier_groups(&g_undef);
-        assert_eq!(rp.pending_discard, vec![(img1, vk::ImageAspectFlags::COLOR)]);
-        assert_eq!(rp.discard_barriers, 1);
+        // Only after GPU retirement removes it from `pinned` is the span free.
+        rp.pinned.remove(&vk::Image::from_raw(0x101));
+        assert!(!rp.overlaps_live(7, 0x20000, 0x40000));
+    }
 
-        // Using id 1 (transitioned) does not increment first_use_no_transition; id 2 (untransitioned) does.
+    #[test]
+    fn legacy_aliasing_activates_explicit_after_and_defers_wildcard() {
+        let mut rp = RtPlace { enabled: true, ..Default::default() };
+        insert_rt(&mut rp, 1, 0x101, 3, 0x0, 0x20000, RtState::Initialized);
+        insert_rt(&mut rp, 2, 0x102, 3, 0x10000, 0x30000, RtState::Initialized);
+        insert_rt(&mut rp, 3, 0x103, 3, 0x40000, 0x60000, RtState::Initialized);
+
+        // Explicit `after = 2`: activates immediately and queues UNDEFINED -> GENERAL.
+        rp.on_legacy_barriers(&[frame::d3d::ResBarrier::Aliasing { before: 1, after: 2 }]);
+        assert_eq!(rp.pending_discard, vec![(vk::Image::from_raw(0x102), vk::ImageAspectFlags::COLOR)]);
+        assert_eq!(rp.alias_activate_barriers, 1);
+        assert_eq!(rp.by_id[&2].state, RtState::Initialized);
+        rp.pending_discard.clear();
+
+        // Wildcard `after = 0, before = 1`: marks overlapping id 2 PendingAliasDiscard, leaves disjoint id 3 alone.
+        rp.on_legacy_barriers(&[frame::d3d::ResBarrier::Aliasing { before: 1, after: 0 }]);
+        assert!(rp.pending_discard.is_empty(), "wildcard aliasing must defer transition");
+        assert_eq!(rp.by_id[&1].state, RtState::Initialized);
+        assert_eq!(rp.by_id[&2].state, RtState::PendingAliasDiscard);
+        assert_eq!(rp.by_id[&3].state, RtState::Initialized);
+
+        // Activating clear/copy on id 2 queues UNDEFINED -> GENERAL and transitions to Initialized.
+        rp.activate(2);
+        assert_eq!(rp.pending_discard, vec![(vk::Image::from_raw(0x102), vk::ImageAspectFlags::COLOR)]);
+        assert_eq!(rp.by_id[&2].state, RtState::Initialized);
+        assert_eq!(rp.alias_activate_barriers, 2);
+    }
+
+    #[test]
+    fn defensive_first_use_queues_barrier_and_counts_once() {
+        let mut rp = RtPlace { enabled: true, ..Default::default() };
+        insert_rt(&mut rp, 1, 0x101, 1, 0x0, 0x10000, RtState::Initialized);
+        insert_rt(&mut rp, 2, 0x102, 1, 0x0, 0x10000, RtState::Uninitialized);
+
         rp.note_uses(&[1, 2]);
         assert_eq!(rp.first_use_no_transition, 1);
-        // Subsequent use of id 2 does not double-count.
+        assert_eq!(rp.pending_discard, vec![(vk::Image::from_raw(0x102), vk::ImageAspectFlags::COLOR)]);
+        assert_eq!(rp.by_id[&2].state, RtState::Initialized);
+
+        // Subsequent use does not re-queue or double-count.
+        rp.pending_discard.clear();
         rp.note_uses(&[2]);
         assert_eq!(rp.first_use_no_transition, 1);
+        assert!(rp.pending_discard.is_empty());
     }
 }
