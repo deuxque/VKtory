@@ -377,7 +377,7 @@ impl VulkanBackend {
                     }
                     self.lazy.remove(&id);
                     let t1 = crate::tick::Tick::now();
-                    let made = self.make_image(&rd, id, Some(frame::texture::TexKey::Placed { address, desc: *r }));
+                    let made = self.make_image(&rd, id, Some(frame::texture::TexKey::Placed { address, desc: *r }), None);
                     self.pf("be:  of which placed image creation (write_view)", t1);
                     match made {
                         Ok(i) => {

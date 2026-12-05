@@ -133,11 +133,19 @@ fn spans_overlap(a_chunk: u32, a_off: u64, a_end: u64, b_chunk: u32, b_off: u64,
     a_chunk == b_chunk && a_off < b_end && b_off < a_end
 }
 
+/// Resolves the title address for an in-place RT bind.
+/// `TexKey::Placed` always wins over any caller-supplied fallback address, and `0` is treated as absent.
+pub(crate) fn resolve_bind_addr(key: Option<frame::texture::TexKey>, explicit_addr: Option<u64>) -> Option<u64> {
+    match key {
+        Some(frame::texture::TexKey::Placed { address, .. }) => Some(address),
+        _ => explicit_addr,
+    }
+    .filter(|&a| a != 0)
+}
+
 #[derive(Default)]
 pub(crate) struct RtPlace {
     pub(crate) enabled: bool,
-    /// Title address stashed by `create_object` right before calling `make_image`.
-    pub(crate) next_addr: Option<u64>,
     /// Live, `kept_shown`, and retired-in-flight in-place image -> physical span & pinned chunk.
     pinned: HashMap<vk::Image, PinnedRt>,
     /// Live D3D12 resource id -> image, span, and layout initialization state.
@@ -149,6 +157,8 @@ pub(crate) struct RtPlace {
     pending_discard: Vec<(vk::Image, vk::ImageAspectFlags)>,
     pub(crate) made: u64,
     pub(crate) made_bytes: u64,
+    pub(crate) cpu_mapped: u64,
+    pub(crate) gpu_only: u64,
     pub(crate) deferred_init: u64,
     pub(crate) discard_barriers: u64,
     pub(crate) alias_activate_barriers: u64,
@@ -279,9 +289,11 @@ impl RtPlace {
             .collect();
         let skip_str = if skips.is_empty() { String::new() } else { format!(", skips [{}]", skips.join(", ")) };
         format!(
-            "; rt_in_place: made {} ({} MB), pinned {}, deferred_init {}, discard_barriers {}, alias_activate_barriers {}, first_use_no_transition {}{skip_str}",
+            "; rt_in_place: made {} ({} MB; cpu_mapped {}, gpu_only {}), pinned {}, deferred_init {}, discard_barriers {}, alias_activate_barriers {}, first_use_no_transition {}{skip_str}",
             self.made,
             self.made_bytes >> 20,
+            self.cpu_mapped,
+            self.gpu_only,
             self.pinned.len(),
             self.deferred_init,
             self.discard_barriers,
@@ -298,6 +310,7 @@ impl VulkanBackend {
     }
 
     /// Attempts to bind an optimal color RT or UAV color texture directly over its `umem` VRAM chunk.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn try_bind_rt_in_place(
         &mut self,
         id: u64,
@@ -306,11 +319,8 @@ impl VulkanBackend {
         image: vk::Image,
         req: vk::MemoryRequirements,
         key: Option<frame::texture::TexKey>,
+        explicit_addr: Option<u64>,
     ) -> Result<BindOutcome, String> {
-        let addr = self.rtplace.next_addr.take().or(match key {
-            Some(frame::texture::TexKey::Placed { address, .. }) => Some(address),
-            _ => None,
-        });
         if !self.live {
             return Ok(BindOutcome::Fallback);
         }
@@ -321,7 +331,7 @@ impl VulkanBackend {
             }
             return Ok(BindOutcome::Fallback);
         }
-        let Some(address) = addr.filter(|&a| a != 0) else {
+        let Some(address) = resolve_bind_addr(key, explicit_addr) else {
             self.rtplace.skips[SkipReason::NoAddress as usize] += 1;
             return Ok(BindOutcome::Fallback);
         };
@@ -330,17 +340,17 @@ impl VulkanBackend {
             self.rtplace.skips[SkipReason::NotVramOrUnmapped as usize] += 1;
             return Ok(BindOutcome::Fallback);
         };
-        let Some((mem, off, run, mem_ty, kind, chunk_id)) = tm.m.pin_memory(address as usize) else {
+        let Some((mem, off, run, mem_ty, kind, chunk_id, cpu_mapped)) = tm.m.pin_memory(address as usize, req.size) else {
             self.rtplace.skips[SkipReason::NotVramOrUnmapped as usize] += 1;
             return Ok(BindOutcome::Fallback);
         };
         if let Err(r) = check_mem_fit(kind, mem_ty, off, run, req, title_size) {
-            tm.m.unpin_chunk(chunk_id);
+            tm.m.unpin_chunk(chunk_id, off, req.size);
             self.rtplace.skips[r as usize] += 1;
             return Ok(BindOutcome::Fallback);
         }
         if unsafe { self.d.dev.bind_image_memory(image, mem, off) }.is_err() {
-            tm.m.unpin_chunk(chunk_id);
+            tm.m.unpin_chunk(chunk_id, off, req.size);
             self.rtplace.skips[SkipReason::RunAlignOrMemType as usize] += 1;
             return Ok(BindOutcome::Fallback);
         }
@@ -356,6 +366,11 @@ impl VulkanBackend {
         self.rtplace.by_id.insert(id, RtEntry { image, aspect: vk::ImageAspectFlags::COLOR, chunk_id, off, end, state });
         self.rtplace.made += 1;
         self.rtplace.made_bytes += req.size;
+        if cpu_mapped {
+            self.rtplace.cpu_mapped += 1;
+        } else {
+            self.rtplace.gpu_only += 1;
+        }
         Ok(BindOutcome::Bound { deferred_init })
     }
 
@@ -431,12 +446,12 @@ impl VulkanBackend {
         self.sync_stats.barriers += 1;
     }
 
-    /// Unpins the backing `umem` chunk after `vkDestroyImage` has run past GPU retirement.
+    /// Unpins the backing `umem` chunk span after `vkDestroyImage` has run past GPU retirement.
     pub(crate) fn rtplace_freed(&mut self, image: vk::Image) {
         if let Some(p) = self.rtplace.pinned.remove(&image)
             && let Some(tm) = self.tm.as_ref()
         {
-            tm.m.unpin_chunk(p.chunk_id);
+            tm.m.unpin_chunk(p.chunk_id, p.off, p.end - p.off);
         }
     }
 
@@ -444,7 +459,7 @@ impl VulkanBackend {
     pub(crate) fn rtplace_clear(&mut self) {
         if let Some(tm) = self.tm.as_ref() {
             for (_, p) in self.rtplace.pinned.drain() {
-                tm.m.unpin_chunk(p.chunk_id);
+                tm.m.unpin_chunk(p.chunk_id, p.off, p.end - p.off);
             }
         } else {
             self.rtplace.pinned.clear();
@@ -576,5 +591,20 @@ mod tests {
         rp.note_uses(&[2]);
         assert_eq!(rp.first_use_no_transition, 1);
         assert!(rp.pending_discard.is_empty());
+    }
+
+    #[test]
+    fn placed_address_cannot_be_hijacked_by_explicit_or_earlier_call() {
+        let placed = frame::texture::TexKey::Placed {
+            address: 0x9_2000_0000,
+            desc: [0; 14],
+        };
+        // Even if a caller passes a non-matching explicit address, TexKey::Placed always wins.
+        assert_eq!(resolve_bind_addr(Some(placed), Some(0x9_1000_0000)), Some(0x9_2000_0000));
+        assert_eq!(resolve_bind_addr(Some(placed), None), Some(0x9_2000_0000));
+        // Object key uses the explicit address passed directly to that call (no shared side-channel state).
+        assert_eq!(resolve_bind_addr(Some(frame::texture::TexKey::Object(1)), Some(0x9_3000_0000)), Some(0x9_3000_0000));
+        assert_eq!(resolve_bind_addr(Some(frame::texture::TexKey::Object(1)), Some(0)), None);
+        assert_eq!(resolve_bind_addr(Some(frame::texture::TexKey::Object(1)), None), None);
     }
 }

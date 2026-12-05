@@ -3271,13 +3271,13 @@ impl Backend for VulkanBackend {
                         self.lazy.insert(obj.id, (d, frame::texture::TexKey::Object(obj.id)));
                         return;
                     }
-                    self.rtplace.next_addr = r.address.or(obj.addresses.first().copied()).or_else(|| r.heap.and_then(|(h, off)| self.cfg.heap_addrs.get(&h).map(|b| b + off)));
-                    match self.make_image(&d, obj.id, Some(frame::texture::TexKey::Object(obj.id))) {
+                    let res_addr = r.address.or(obj.addresses.first().copied()).or_else(|| r.heap.and_then(|(h, off)| self.cfg.heap_addrs.get(&h).map(|b| b + off)));
+                    match self.make_image(&d, obj.id, Some(frame::texture::TexKey::Object(obj.id)), res_addr) {
                         Ok(i) => {
                             self.image_made(obj.id, i);
                             // Written by the GPU: what views placed at its address show (`alias_at`).
                             if d.flags & 7 != 0
-                                && let Some(a) = r.address.or(obj.addresses.first().copied()).or_else(|| r.heap.and_then(|(h, off)| self.cfg.heap_addrs.get(&h).map(|b| b + off)))
+                                && let Some(a) = res_addr
                             {
                                 if a == 0 {
                                     self.at_zero.2 += 1;
