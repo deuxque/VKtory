@@ -139,10 +139,39 @@ pub(crate) extern "system" fn execute(this: This, count: u32, lists: *const This
 
 /// The start of a present plane: frame token, then the plane's resources.
 #[repr(C)]
+/// One `D3D12XBOX_PRESENT_PLANE_PARAMETERS` entry (0x48-byte console stride).
+#[repr(C)]
 pub(crate) struct Plane {
     token: u64,
     count: u32,
     resources: *const This,
+    _tail: [u8; 0x30],
+}
+
+const _: () = assert!(std::mem::size_of::<Plane>() == 0x48);
+
+/// Collects non-null plane resource pointers across all `planes` entries at 0x48-byte stride
+/// in plane order `[plane0, plane1, ...]`.
+fn collect_plane_resources(planes: u32, plane_parameters: *const Plane) -> Vec<This> {
+    if planes == 0 || plane_parameters.is_null() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity((planes as usize).min(4));
+    for i in 0..(planes as usize).min(4) {
+        // SAFETY: caller passes an array of `planes` `D3D12XBOX_PRESENT_PLANE_PARAMETERS` entries.
+        let p = unsafe { &*plane_parameters.add(i) };
+        if p.count == 0 || p.resources.is_null() {
+            continue;
+        }
+        for j in 0..(p.count as usize).min(4) {
+            // SAFETY: `p.resources` points to `p.count` `ID3D12Resource*` entries.
+            let r = unsafe { *p.resources.add(j) };
+            if !r.is_null() {
+                out.push(r);
+            }
+        }
+    }
+    out
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
@@ -277,7 +306,8 @@ fn system_timestamp() -> u64 {
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
 
-/// A present: recorded; vkback shows the first plane's first resource in the title's window.
+/// A present: recorded with all non-null plane resources `[plane0, plane1, ...]`;
+/// vkback composites two planes (e.g. Series S 1080p world + 4K UI) or shows plane 0.
 extern "system" fn present(
     this: This,
     planes: u32,
@@ -285,7 +315,16 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     #[cfg(windows)]
-    crate::record::call!(crate::record::Entry::Present, this, planes, crate::record::Bytes::of(plane_parameters, planes as usize), crate::record::Bytes::of(if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).resources } } else { std::ptr::null() }, if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).count as usize } } else { 0 }));
+    {
+        let res = collect_plane_resources(planes, plane_parameters);
+        crate::record::call!(
+            crate::record::Entry::Present,
+            this,
+            planes,
+            crate::record::Bytes::of(plane_parameters, planes as usize),
+            crate::record::Bytes::of(res.as_ptr(), res.len())
+        );
+    }
     let called = crate::timeline::span("the title's Present");
     #[cfg(windows)]
     crate::timeline::title_thread();
@@ -681,6 +720,23 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+
+    #[test]
+    fn collect_plane_resources_walks_0x48_stride_and_skips_nulls() {
+        assert_eq!(std::mem::size_of::<Plane>(), 0x48);
+        let r0: This = 0x749ce0 as This;
+        let r1: This = 0x749bc0 as This;
+        let p0_arr = [r0];
+        let p1_arr = [std::ptr::null_mut(), r1];
+        let planes = [
+            Plane { token: 1, count: 1, resources: p0_arr.as_ptr(), _tail: [0; 0x30] },
+            Plane { token: 2, count: 2, resources: p1_arr.as_ptr(), _tail: [0; 0x30] },
+        ];
+        assert_eq!(collect_plane_resources(2, planes.as_ptr()), vec![r0, r1]);
+        assert_eq!(collect_plane_resources(1, planes.as_ptr()), vec![r0]);
+        assert!(collect_plane_resources(0, planes.as_ptr()).is_empty());
+        assert!(collect_plane_resources(2, std::ptr::null()).is_empty());
     }
 }
 

@@ -9,10 +9,15 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform texture2D src;
 layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dst;
+layout(set = 0, binding = 2) uniform texture2D overlay;
 layout(push_constant) uniform P {
     ivec2 src_size;
     ivec2 dst_size;
-    uint flags; // bit 0: decode sRGB after the fetch (UNORM holding sRGB-encoded values), bit 1: encode the result
+    // bit 0: decode src sRGB, bit 1: encode dst sRGB,
+    // bit 2: composite overlay plane (premultiplied alpha), bit 3: decode overlay sRGB.
+    uint flags;
+    uint _pad;
+    ivec2 ov_size;
 } p;
 
 vec3 decode(vec3 c) {
@@ -22,27 +27,36 @@ vec3 encode(vec3 c) {
     return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
 }
 
-void main() {
-    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(o, p.dst_size))) return;
-    vec2 scale = vec2(p.src_size) / vec2(p.dst_size);
+vec4 sample_area(texture2D tex, ivec2 tex_size, ivec2 o, bool decode_srgb) {
+    vec2 scale = vec2(tex_size) / vec2(p.dst_size);
     vec2 lo = vec2(o) * scale;
     vec2 hi = vec2(o + 1) * scale;
     ivec2 j0 = ivec2(floor(lo));
-    ivec2 j1 = min(ivec2(ceil(hi)), p.src_size);
+    ivec2 j1 = min(ivec2(ceil(hi)), tex_size);
     vec4 sum = vec4(0.0);
     float wsum = 0.0;
     for (int y = j0.y; y < j1.y; y++) {
         float wy = min(hi.y, float(y + 1)) - max(lo.y, float(y));
         for (int x = j0.x; x < j1.x; x++) {
             float w = (min(hi.x, float(x + 1)) - max(lo.x, float(x))) * wy;
-            vec4 c = texelFetch(src, ivec2(x, y), 0);
-            if ((p.flags & 1u) != 0u) c.rgb = decode(c.rgb);
+            vec4 c = texelFetch(tex, ivec2(x, y), 0);
+            if (decode_srgb) c.rgb = decode(c.rgb);
             sum += c * w;
             wsum += w;
         }
     }
-    vec4 r = sum / wsum;
+    return sum / max(wsum, 1e-6);
+}
+
+void main() {
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(o, p.dst_size))) return;
+    vec4 r = sample_area(src, p.src_size, o, (p.flags & 1u) != 0u);
+    if ((p.flags & 4u) != 0u) {
+        vec4 ui = sample_area(overlay, p.ov_size, o, (p.flags & 8u) != 0u);
+        r.rgb = clamp(ui.rgb + (1.0 - ui.a) * r.rgb, 0.0, 1.0);
+        r.a = 1.0;
+    }
     if ((p.flags & 2u) != 0u) r.rgb = encode(clamp(r.rgb, 0.0, 1.0));
     imageStore(dst, o, r);
 }

@@ -39,6 +39,8 @@ struct Push {
     src: [i32; 2],
     dst: [i32; 2],
     flags: u32,
+    _pad: u32,
+    ov: [i32; 2],
 }
 
 struct Inter {
@@ -60,6 +62,8 @@ pub struct Scale {
     /// The view of the source frame in the descriptor set, replaced every present (the image
     /// handle may be a new image; the previous present is done before the next one records).
     src_view: vk::ImageView,
+    /// Optional view of the overlay plane (binding 2) when compositing two PresentX planes.
+    ov_view: vk::ImageView,
     queries: vk::QueryPool,
     period_ns: f64,
     /// Both timestamps of the last recorded frame are written (and not read yet).
@@ -91,6 +95,7 @@ impl Scale {
             let binds = [
                 vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
                 vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
+                vk::DescriptorSetLayoutBinding::default().binding(2).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
             ];
             let mut s = Scale {
                 dev: d.dev.clone(),
@@ -101,6 +106,7 @@ impl Scale {
                 set: vk::DescriptorSet::null(),
                 inter: None,
                 src_view: vk::ImageView::null(),
+                ov_view: vk::ImageView::null(),
                 queries: vk::QueryPool::null(),
                 period_ns: f64::from(d.instance.get_physical_device_properties(d.phys).limits.timestamp_period),
                 pending: false,
@@ -117,7 +123,7 @@ impl Scale {
             d.dev.destroy_shader_module(m, None);
             s.pipe = p.map_err(|(_, x)| e("pipeline", x))?[0];
             let sizes = [
-                vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1),
+                vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(2),
                 vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1),
             ];
             s.pool = d.dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(|x| e("pool", x))?;
@@ -133,8 +139,9 @@ impl Scale {
     }
 
     /// Makes ready one frame: the intermediate for `bw` x `bh` (made again when the size changed;
-    /// the previous present is done, see `Presenter::show`), a view of `src` and the descriptors.
-    pub unsafe fn prepare(&mut self, d: &Dev, cb: vk::CommandBuffer, src: vk::Image, fmt: vk::Format, bw: u32, bh: u32) -> Result<(), String> {
+    /// the previous present is done, see `Presenter::show`), views of `src` (and optional `overlay`) and descriptors.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn prepare(&mut self, d: &Dev, cb: vk::CommandBuffer, src: vk::Image, fmt: vk::Format, overlay: Option<(vk::Image, vk::Format)>, bw: u32, bh: u32) -> Result<(), String> {
         unsafe {
             if self.inter.as_ref().is_some_and(|i| (i.w, i.h) != (bw, bh)) {
                 self.free_inter();
@@ -183,21 +190,34 @@ impl Scale {
                 d.dev.destroy_image_view(self.src_view, None);
                 self.src_view = vk::ImageView::null();
             }
+            if self.ov_view != vk::ImageView::null() {
+                d.dev.destroy_image_view(self.ov_view, None);
+                self.ov_view = vk::ImageView::null();
+            }
             self.src_view = d.dev.create_image_view(&view_info(src, fmt), None).map_err(|e| format!("present scale source view: {e}"))?;
+            let ov_view = if let Some((ov_img, ov_fmt)) = overlay {
+                let v = d.dev.create_image_view(&view_info(ov_img, ov_fmt), None).map_err(|e| format!("present scale overlay view: {e}"))?;
+                self.ov_view = v;
+                v
+            } else {
+                self.src_view
+            };
             let s = [vk::DescriptorImageInfo::default().image_view(self.src_view).image_layout(vk::ImageLayout::GENERAL)];
             let o = [vk::DescriptorImageInfo::default().image_view(self.inter.as_ref().unwrap().view).image_layout(vk::ImageLayout::GENERAL)];
+            let ov = [vk::DescriptorImageInfo::default().image_view(ov_view).image_layout(vk::ImageLayout::GENERAL)];
             let w = [
                 vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&s),
                 vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&o),
+                vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(2).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&ov),
             ];
             d.dev.update_descriptor_sets(&w, &[]);
             Ok(())
         }
     }
 
-    /// Records the dispatch (after the barrier that makes the source readable).
-    pub unsafe fn record(&self, cb: vk::CommandBuffer, src: (u32, u32), dst: (u32, u32), flags: u32) {
-        let p = Push { src: [src.0 as i32, src.1 as i32], dst: [dst.0 as i32, dst.1 as i32], flags };
+    /// Records the dispatch (after the barrier that makes the source/overlay readable).
+    pub unsafe fn record(&self, cb: vk::CommandBuffer, src: (u32, u32), dst: (u32, u32), flags: u32, ov: (u32, u32)) {
+        let p = Push { src: [src.0 as i32, src.1 as i32], dst: [dst.0 as i32, dst.1 as i32], flags, _pad: 0, ov: [ov.0 as i32, ov.1 as i32] };
         unsafe {
             self.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipe);
             self.dev.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
@@ -262,6 +282,9 @@ impl Drop for Scale {
             self.free_inter();
             if self.src_view != vk::ImageView::null() {
                 self.dev.destroy_image_view(self.src_view, None);
+            }
+            if self.ov_view != vk::ImageView::null() {
+                self.dev.destroy_image_view(self.ov_view, None);
             }
             self.dev.destroy_query_pool(self.queries, None);
             self.dev.destroy_descriptor_pool(self.pool, None);

@@ -258,12 +258,20 @@ impl VulkanBackend {
         self.hold.window = win;
     }
 
-    /// Shows the title's frame `src` in the game window: whether it was shown.
-    pub fn show_title(&mut self, src: ash::vk::Image, w: u32, h: u32, fmt: ash::vk::Format, log: &mut dyn FnMut(&str)) -> bool {
+    /// Shows the title's frame `src` (with optional premultiplied-alpha `overlay` plane) in the game window: whether it was shown.
+    pub fn show_title(
+        &mut self,
+        src: ash::vk::Image,
+        w: u32,
+        h: u32,
+        fmt: ash::vk::Format,
+        overlay: Option<(ash::vk::Image, u32, u32, ash::vk::Format)>,
+        log: &mut dyn FnMut(&str),
+    ) -> bool {
         let text = self.lingering(Instant::now()).then(|| self.line_counts());
         let line = text.as_ref().map(|(t, done, total)| (t.as_str(), *done, *total));
         let mut win = std::mem::take(&mut self.hold.window);
-        let shown = win.show(&self.d, &|f| self.queue_call(f), crate::present::Source::Title { src, w, h, fmt, line }, log);
+        let shown = win.show(&self.d, &|f| self.queue_call(f), crate::present::Source::Title { src, w, h, fmt, overlay, line }, log);
         self.hold.window = win;
         shown
     }
