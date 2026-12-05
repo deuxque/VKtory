@@ -228,15 +228,60 @@ impl Live {
         let t0 = crate::tick::Tick::now();
         let complete = self.be.pipelines_at_present(&mut *self.log);
         self.be.pf("present: pipelines (compile hold, collect, warm-up, sweep)", t0);
-        let Some(&src) = self.present_hint.as_ref().or(resources.first()) else { return };
-        let Some((img, w, h, fmt)) = self.be.image_of(src) else { return };
+        let Some((base_id, overlay_id)) = resolve_present_planes(resources, self.present_hint) else { return };
+        let Some((img, w, h, fmt)) = self.be.image_of(base_id) else { return };
+        let overlay = overlay_id.and_then(|oid| self.be.image_of(oid));
         if self.lag > self.lag_limit || !complete {
             return;
         }
         let t0 = crate::tick::Tick::now();
-        if self.be.show_title(img, w, h, fmt, &mut *self.log) {
+        if self.be.show_title(img, w, h, fmt, overlay, &mut *self.log) {
             self.stats.shown += 1;
         }
         self.be.pf("present: window show (acquire, record the blit)", t0);
+    }
+}
+
+/// Resolves `(base, optional_overlay)` from `PresentX` plane resources and `present_hint`.
+///
+/// When `PresentX` supplies two distinct planes (e.g. Series S `[world_1080p, ui_4k]`),
+/// both are preserved in order so a stale/overlay `present_hint` never drops Plane 0.
+/// Single-plane presents (`<= 1` unique resource) keep the existing `present_hint` fallback.
+pub(crate) fn resolve_present_planes(resources: &[u64], present_hint: Option<u64>) -> Option<(u64, Option<u64>)> {
+    let mut unique: Vec<u64> = Vec::with_capacity(resources.len().min(4));
+    for &r in resources {
+        if r != 0 && !unique.contains(&r) {
+            unique.push(r);
+        }
+    }
+    if unique.len() >= 2 {
+        Some((unique[0], Some(unique[1])))
+    } else {
+        present_hint.or_else(|| unique.first().copied()).map(|base| (base, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_present_planes;
+
+    #[test]
+    fn single_plane_keeps_present_hint_fallback() {
+        assert_eq!(resolve_present_planes(&[0x749ce0], Some(0x749bc0)), Some((0x749bc0, None)));
+        assert_eq!(resolve_present_planes(&[0x749ce0], None), Some((0x749ce0, None)));
+        assert_eq!(resolve_present_planes(&[], Some(0x749bc0)), Some((0x749bc0, None)));
+        assert_eq!(resolve_present_planes(&[], None), None);
+    }
+
+    #[test]
+    fn two_planes_preserve_base_and_overlay_ignoring_stale_hint() {
+        assert_eq!(resolve_present_planes(&[0x749ce0, 0x749bc0], Some(0x749bc0)), Some((0x749ce0, Some(0x749bc0))));
+        assert_eq!(resolve_present_planes(&[0x749ce0, 0x749bc0], None), Some((0x749ce0, Some(0x749bc0))));
+    }
+
+    #[test]
+    fn duplicate_and_zero_planes_collapse_cleanly() {
+        assert_eq!(resolve_present_planes(&[0x749ce0, 0x749ce0], None), Some((0x749ce0, None)));
+        assert_eq!(resolve_present_planes(&[0, 0x749ce0, 0, 0x749bc0], Some(0x749bc0)), Some((0x749ce0, Some(0x749bc0))));
     }
 }

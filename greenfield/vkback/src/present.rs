@@ -24,7 +24,14 @@ mod xcb;
 /// What a present shows: the title's frame (with the compile line over it for a moment after a
 /// wait, `line`), or the last one shown with the compile line over it (`pipewait`).
 pub enum Source<'a> {
-    Title { src: vk::Image, w: u32, h: u32, fmt: vk::Format, line: Option<(&'a str, usize, usize)> },
+    Title {
+        src: vk::Image,
+        w: u32,
+        h: u32,
+        fmt: vk::Format,
+        overlay: Option<(vk::Image, u32, u32, vk::Format)>,
+        line: Option<(&'a str, usize, usize)>,
+    },
     Overlay { text: &'a str, done: usize, total: usize },
 }
 
@@ -474,19 +481,24 @@ impl Presenter {
         let (ew, eh) = (self.extent.width, self.extent.height);
         unsafe {
             match *what {
-                Source::Title { src, w, h, fmt, line } => {
+                Source::Title { src, w, h, fmt, overlay, line } => {
                     // Keep the aspect ratio: letterbox into the window.
                     let (ww, wh) = (ew as f32, eh as f32);
                     let s = (ww / w as f32).min(wh / h as f32);
                     let (bw, bh) = (((w as f32 * s) as i32).max(1), ((h as f32 * s) as i32).max(1));
                     let (ox, oy) = ((ww as i32 - bw) / 2, (wh as i32 - bh) / 2);
-                    // A shrink goes through the area filter (scale.rs); the same size (nothing to
-                    // filter: a plain copy), an enlargement (bilinear is right for that), a source
-                    // the filter cannot read go through the blit.
+                    // A shrink or two-plane composite goes through the compute area filter (scale.rs);
+                    // single-plane same-size/enlargement or unsampleable sources stay on the blit.
                     let shrink = (bw as u32) < w || (bh as u32) < h;
-                    let flags = if shrink { scale::flags_for(d, fmt) } else { None };
+                    let ov_flags = overlay.and_then(|(_, _, _, ofmt)| scale::flags_for(d, ofmt));
+                    let base_flags = if shrink || overlay.is_some() { scale::flags_for(d, fmt) } else { None };
+                    let flags = match (base_flags, overlay, ov_flags) {
+                        (Some(bf), Some(_), Some(of)) => Some(bf | 4 | ((of & 1) << 3)),
+                        (Some(bf), None, _) => Some(bf),
+                        _ => None,
+                    };
                     let filter = match (self.scale.as_mut(), flags) {
-                        (Some(sc), Some(_)) => match sc.prepare(d, cb, src, fmt, bw as u32, bh as u32) {
+                        (Some(sc), Some(_)) => match sc.prepare(d, cb, src, fmt, overlay.map(|(oi, _, _, ofmt)| (oi, ofmt)), bw as u32, bh as u32) {
                             Ok(()) => true,
                             Err(e) => {
                                 eprintln!("vkback live: {e}; this frame is shrunk with the bilinear blit");
@@ -502,11 +514,20 @@ impl Presenter {
                         .new_layout(vk::ImageLayout::GENERAL)
                         .image(src)
                         .subresource_range(range);
-                    // The title's last write to the frame -> the filter's read (or the blit's); the
-                    // intermediate's earlier reads (the previous present's copy) are ordered by the
-                    // same all-commands source stage.
+                    // The title's last write to the frame (and optional overlay plane) -> the filter's read (or the blit's).
                     let to = if filter { vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER } else { vk::PipelineStageFlags::TRANSFER };
-                    d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, to, vk::DependencyFlags::empty(), &[held_b], &[], &[to_dst, src_b]);
+                    if let (true, Some((ov_img, _, _, _))) = (filter, overlay) {
+                        let ov_b = vk::ImageMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                            .old_layout(vk::ImageLayout::GENERAL)
+                            .new_layout(vk::ImageLayout::GENERAL)
+                            .image(ov_img)
+                            .subresource_range(range);
+                        d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, to, vk::DependencyFlags::empty(), &[held_b], &[], &[to_dst, src_b, ov_b]);
+                    } else {
+                        d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, to, vk::DependencyFlags::empty(), &[held_b], &[], &[to_dst, src_b]);
+                    }
                     if let Some(sc) = self.scale.as_mut() {
                         sc.stamp_begin(cb);
                     }
@@ -539,7 +560,8 @@ impl Presenter {
                         }
                     }
                     if filter {
-                        self.scale.as_ref().unwrap().record(cb, (w, h), (bw as u32, bh as u32), flags.unwrap());
+                        let ov_dim = overlay.map_or((0, 0), |(_, ow, oh, _)| (ow, oh));
+                        self.scale.as_ref().unwrap().record(cb, (w, h), (bw as u32, bh as u32), flags.unwrap(), ov_dim);
                         // The filter's write -> the copies' read, and the clears -> the copies.
                         let b = vk::MemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
@@ -749,10 +771,14 @@ impl Presenter {
                     sc.collect(log, "filter");
                 }
             }
+            let ov_desc = match what {
+                Source::Title { overlay: Some((_, ow, oh, ofmt)), .. } => format!(" + overlay {ow}x{oh} {ofmt:?}"),
+                _ => String::new(),
+            };
             if src != vk::Image::null() && self.src_seen != Some((w, h, fmt)) {
                 self.src_seen = Some((w, h, fmt));
                 log(&format!(
-                    "vkback live: presented title frame {w}x{h} {fmt:?} (display-encoded values, averaged in linear light: {}), window {}x{} {:?} {:?}; shrink: {}",
+                    "vkback live: presented title frame {w}x{h} {fmt:?}{ov_desc} (display-encoded values, averaged in linear light: {}), window {}x{} {:?} {:?}; shrink: {}",
                     match scale::flags_for(d, fmt) {
                         Some(0) => "float taken as linear",
                         Some(2) => "sRGB format, decoded by the sampler",
