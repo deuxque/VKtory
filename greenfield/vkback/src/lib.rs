@@ -611,13 +611,10 @@ pub struct VulkanBackend {
     conflict: bool,
     /// Descriptor copies (staging ring -> descriptor buffers) applied at the start of the epoch.
     epoch_copies: Vec<(vk::Buffer, vk::BufferCopy)>,
-    /// Indirect-argument clamps (push constants) run in the epoch prologue.
-    epoch_clamps: Vec<[u8; 32]>,
-    /// Direct mode: the open command buffer with this epoch's clamps (sync.rs `clamp_prologue`).
+    /// Precise mode: open command buffer with this epoch's ExecuteIndirect clamps (sync.rs `clamp_prologue`).
     clamp_pro: Option<vk::CommandBuffer>,
-    /// Direct mode: a draw or dispatch was recorded after the open clamp prologue took its place
-    /// (gpu-hints #5 count in `execute_indirect`).
-    wrote_after_pro: bool,
+    /// Precise mode: split-epoch clamp sequencing & epoch-prologue insertion state (sync.rs).
+    epoch_clamp: sync::EpochClampState,
     /// Stages and write accesses of work recorded since the last barrier.
     since: (vk::PipelineStageFlags2, vk::AccessFlags2),
     /// Ops recorded in the current epoch body.
@@ -915,9 +912,8 @@ impl VulkanBackend {
                 cur_reads: Default::default(),
                 conflict: false,
                 epoch_copies: vec![],
-                epoch_clamps: vec![],
                 clamp_pro: None,
-                wrote_after_pro: false,
+                epoch_clamp: Default::default(),
                 since: (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
                 body_ops: 0,
                 clear_convert: true,
@@ -1869,6 +1865,7 @@ impl VulkanBackend {
     pub fn release_after_loss(&mut self) {
         // An open clamp prologue is in `ended` already.
         self.clamp_pro = None;
+        self.epoch_clamp.reset_epoch(0, false);
         let (dev, pool) = (&self.d.dev, self.d.pool);
         self.vk.ledger.free_lost(dev, pool, &std::mem::take(&mut self.ended));
         if let Some(cb) = self.cb.take() {
@@ -3566,36 +3563,14 @@ impl Backend for VulkanBackend {
         if self.marks_on && self.prof_indirect.len() < MK_CAP as usize {
             self.prof_indirect.push((self.rec.cur_pipeline, off, code));
         }
-        if self.precise && !self.direct {
-            // Under D3D12 rules the arguments are final at the epoch's barrier: clamp them in its prologue.
-            self.epoch_clamps.push(pc);
-        } else if self.direct {
-            // gpu-hints #5 (fork 631400f59/3e04ca0af/15c3d0ea7, "clamp right before it runs"): a
-            // draw or dispatch that wrote in this epoch before the op (no title barrier between)
-            // ran after the prologue's clamp read the arguments. The prologue takes its place in
-            // submission order at the epoch's first indirect op (sync.rs `clamp_prologue`), so the
-            // ops at risk are later indirects of the epoch with a draw or dispatch recorded in
-            // between. Copies and label writes are epochs of their own (`pre_op_precise`). Counted
-            // as an upper bound (the writes may be to other memory), with the pipeline.
-            let at_risk = self.clamp_pro.is_some() && self.wrote_after_pro;
-            if at_risk {
-                let p = self.rec.cur_pipeline;
-                self.note("ExecuteIndirect clamped in its epoch's prologue after shader writes in that epoch (args may be read early)", || format!("pipeline {p:#x} kind {kind:?}"));
-            }
-            // In the epoch's clamp prologue (sync.rs `clamp_prologue`): the arguments are final
-            // since the epoch's barrier, and the op keeps its render pass and bindings.
-            let (pro, inline) = self.clamp_prologue(cb);
+        if self.precise {
+            let pro = self.clamp_prologue(cb);
             unsafe {
                 self.vk.cmd_push_constants(pro, self.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, &pc);
                 self.vk.cmd_dispatch(pro, 1, 1, 1);
             }
-            if inline {
-                self.clamp_barrier(pro);
-            }
             self.sync_stats.clamps += 1;
-            // (owner, reason and removal at `verify_clamp`; dispatches only: a draw's check would end
-            // its render pass)
-            if at_risk && crate::envc!("VKB_CLAMP_VERIFY").is_ok_and(|v| v == "1") && matches!(kind, IndirectKind::Dispatch | IndirectKind::DispatchSingle) {
+            if crate::envc!("VKB_CLAMP_VERIFY").is_ok_and(|v| v == "1") && matches!(kind, IndirectKind::Dispatch | IndirectKind::DispatchSingle) {
                 let body = self.cb.unwrap_or(cb);
                 self.verify_clamp(body, &pc);
             }
@@ -3626,10 +3601,12 @@ impl Backend for VulkanBackend {
         }
         let cb = self.cb.unwrap_or(cb);
         let _ = cb;
+        self.epoch_clamp.in_indirect = true;
         match kind {
             IndirectKind::Dispatch | IndirectKind::DispatchSingle => self.dispatch_call(None, Some((sbuf, off))),
             k => self.draw_call(DrawCall::Indirect { kind: k, buffer: sbuf, offset: off }),
         }
+        self.epoch_clamp.in_indirect = false;
         self.indirects += 1;
     }
 
@@ -3883,6 +3860,7 @@ impl Backend for VulkanBackend {
             self.prof_tags.list_start(list);
         }
         self.mark(cb, "other (list start, non-op commands)");
+        self.epoch_clamp.reset_epoch(self.ended.len(), false);
         if self.direct {
             // A list start is a barrier point (its first epoch's prologue in staged mode). Its
             // barrier is a full one, not narrowed to what the previous list recorded since its last
@@ -3910,7 +3888,7 @@ impl Backend for VulkanBackend {
         }
         self.close_clamps();
         if let Some(cb) = self.cb.take() {
-            if self.precise && !(self.direct && self.epoch_copies.is_empty() && self.epoch_clamps.is_empty()) {
+            if self.precise && !(self.direct && self.epoch_copies.is_empty()) {
                 self.close_epoch(cb);
             } else {
                 self.end_pass(cb);
@@ -3926,6 +3904,7 @@ impl Backend for VulkanBackend {
             return;
         }
         let mut cbs = std::mem::take(&mut self.ended);
+        self.epoch_clamp.reset_epoch(0, false);
         // The setup work (image init, uploads, fills) goes first, in the same submission.
         let setup = self.take_setup();
         if let Some((first, _)) = &setup {

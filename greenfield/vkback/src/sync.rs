@@ -5,6 +5,80 @@
 use crate::{VulkanBackend, STAGE_SIZE};
 use ash::vk;
 
+/// Pure state for an epoch's clamp-prologue splitting and epoch-prologue insertion.
+/// Shared between `VulkanBackend` and unit tests so submission-order invariants are tested
+/// directly against production sequencing logic.
+#[derive(Default, Debug, Clone)]
+pub(crate) struct EpochClampState {
+    /// Index in `ended` where this epoch's first command buffer starts (`close_epoch` inserts
+    /// the epoch prologue here, ahead of any split bodies or clamp prologues).
+    pub(crate) epoch_start: usize,
+    /// True once the active body CB has recorded commands that must run before a new clamp
+    /// prologue (an inlined epoch barrier or any recorded op).
+    pub(crate) cb_dirty: bool,
+    /// True if any shader/transfer write ran in the current body before a clamp prologue opened.
+    pub(crate) body_wrote: bool,
+    /// True if any shader/transfer write ran after the currently open clamp prologue took its place.
+    pub(crate) wrote_after_pro: bool,
+    /// True if at least one clamp prologue was opened in this epoch.
+    pub(crate) had_clamps: bool,
+    /// True while `execute_indirect` is recording its own inner `draw_call` / `dispatch_call`.
+    pub(crate) in_indirect: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClampAction {
+    /// Reuse the currently open clamp prologue (no intervening writes).
+    Reuse,
+    /// Open a new clamp prologue.
+    Open {
+        /// Finalize the previously open clamp prologue (already in `ended` before current `body`).
+        close_prev: bool,
+        /// End and push the current `body` CB before pushing the new clamp prologue, then open a fresh `body`.
+        flush_body: bool,
+        /// Emit a leading `SHADER_WRITE | TRANSFER_WRITE -> COMPUTE_SHADER` barrier at the start of the new clamp prologue.
+        leading_barrier: bool,
+    },
+}
+
+impl EpochClampState {
+    pub(crate) fn reset_epoch(&mut self, ended_len: usize, cb_dirty: bool) {
+        self.epoch_start = ended_len;
+        self.cb_dirty = cb_dirty;
+        self.body_wrote = false;
+        self.wrote_after_pro = false;
+        self.had_clamps = false;
+    }
+
+    pub(crate) fn note_op(&mut self, is_indirect_header: bool, writes_mem: bool, has_open_clamp: bool) {
+        if is_indirect_header {
+            return;
+        }
+        self.cb_dirty = true;
+        if writes_mem && !self.in_indirect {
+            if has_open_clamp {
+                self.wrote_after_pro = true;
+            } else {
+                self.body_wrote = true;
+            }
+        }
+    }
+
+    pub(crate) fn plan_clamp(&mut self, has_open_clamp: bool) -> ClampAction {
+        if has_open_clamp && !self.wrote_after_pro {
+            return ClampAction::Reuse;
+        }
+        let close_prev = has_open_clamp;
+        let flush_body = close_prev || self.cb_dirty;
+        let leading_barrier = if close_prev { self.wrote_after_pro } else { self.body_wrote };
+        self.cb_dirty = false;
+        self.body_wrote = false;
+        self.wrote_after_pro = false;
+        self.had_clamps = true;
+        ClampAction::Open { close_prev, flush_body, leading_barrier }
+    }
+}
+
 /// Consolidate staged writes to one buffer before issuing its Vulkan copy. Each byte must
 /// occur in at most one destination region. The later queued write supplies bytes they share,
 /// as it does when writes are applied directly through `queue_write_raw`.
@@ -105,7 +179,7 @@ impl VulkanBackend {
             }
             self.conflict = false;
             self.end_pass(cb);
-            if self.direct && self.pending.is_empty() {
+            if self.direct && self.pending.is_empty() && self.epoch_copies.is_empty() {
                 // Nothing to hoist: the barrier goes in line, in the same command buffer.
                 self.inline_epoch(cb);
             } else {
@@ -158,11 +232,12 @@ impl VulkanBackend {
         self.att_written.extend(atts);
         let (st, acc) = Self::class_scope(class);
         self.since.0 |= st;
-        if self.clamp_pro.is_some() && acc.contains(vk::AccessFlags2::SHADER_WRITE) {
-            self.wrote_after_pro = true;
-        }
+        let writes_mem = acc.intersects(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE);
+        self.epoch_clamp.note_op(class == crate::INDIRECT_CLASS, writes_mem, self.clamp_pro.is_some());
         self.since.1 |= acc;
-        self.body_ops += 1;
+        if class != crate::INDIRECT_CLASS {
+            self.body_ops += 1;
+        }
         if is_copy {
             self.after_barrier = true;
         }
@@ -183,6 +258,7 @@ impl VulkanBackend {
         self.att_written.clear();
         self.need_barrier = false;
         self.body_ops = 0;
+        self.epoch_clamp.reset_epoch(self.ended.len(), true);
     }
 
     /// Precise: closes the epoch of `body` (its prologue: barrier, descriptor copies, barrier; then
@@ -195,6 +271,7 @@ impl VulkanBackend {
         self.ts(cb);
         self.cb_gen += 1;
         self.mark(cb, "other (list start, non-op commands)");
+        self.epoch_clamp.reset_epoch(self.ended.len(), false);
         cb
     }
 
@@ -203,28 +280,30 @@ impl VulkanBackend {
         self.sync_stats.epochs += 1;
         self.end_pass(body);
         let copies = std::mem::take(&mut self.epoch_copies);
-        let clamps = std::mem::take(&mut self.epoch_clamps);
         let body_ops = std::mem::take(&mut self.body_ops);
+        let epoch_start = self.epoch_clamp.epoch_start;
+        let had_clamps = self.epoch_clamp.had_clamps;
+        debug_assert!(epoch_start <= self.ended.len());
         unsafe {
             self.mark(body, "end");
             self.ts(body);
             self.vk.end(body);
             // An empty epoch with nothing to copy or clamp needs no prologue: the next one's barrier
             // covers everything recorded since the last barrier (`since`).
-            if body_ops == 0 && copies.is_empty() && clamps.is_empty() {
+            if body_ops == 0 && copies.is_empty() && !had_clamps {
                 self.sync_stats.skipped_prologues += 1;
                 self.ended.push(body);
             } else {
                 let pro = self.vk.new_cb();
                 self.ts(pro);
                 self.cb_gen += 1;
-                self.mark(pro, "sync: epoch prologue (barriers, descriptor copies, clamps)");
+                self.mark(pro, "sync: epoch prologue (barriers, descriptor copies)");
                 // Prologue k runs after body k-1: order it (and earlier unsynchronised work) first.
                 let ran = !self.since.0.is_empty();
                 if ran {
                     self.barrier_since(pro);
                 }
-                if !copies.is_empty() || !clamps.is_empty() {
+                if !copies.is_empty() {
                     let mut by_buf: Vec<(vk::Buffer, Vec<vk::BufferCopy>)> = vec![];
                     for (b, c) in copies {
                         match by_buf.iter_mut().find(|x| x.0 == b) {
@@ -237,74 +316,60 @@ impl VulkanBackend {
                         self.since.0 |= vk::PipelineStageFlags2::COPY;
                         self.since.1 |= vk::AccessFlags2::TRANSFER_WRITE;
                     }
-                    if !clamps.is_empty() {
-                        self.vk.cmd_bind_pipeline(pro, vk::PipelineBindPoint::COMPUTE, self.clamp.0);
-                        for pc in &clamps {
-                            self.vk.cmd_push_constants(pro, self.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, pc);
-                            self.vk.cmd_dispatch(pro, 1, 1, 1);
-                        }
-                        self.since.0 |= vk::PipelineStageFlags2::COMPUTE_SHADER;
-                        self.since.1 |= vk::AccessFlags2::SHADER_WRITE;
-                    }
                     self.barrier_since(pro);
                 }
                 self.mark(pro, "end");
                 self.ts(pro);
                 self.vk.end(pro);
-                self.ended.push(pro);
+                self.ended.insert(epoch_start, pro);
                 self.ended.push(body);
             }
         }
         self.epoch_reads.clear();
         self.att_written.clear();
         self.need_barrier = false;
+        self.epoch_clamp.reset_epoch(self.ended.len(), false);
     }
 
-    /// Direct mode: the command buffer that holds this epoch's ExecuteIndirect argument clamps, the
-    /// clamp pipeline bound. The first clamp of an epoch ends the current command buffer there and
-    /// puts the prologue between it and a new one for the rest of the epoch; later clamps of the epoch
-    /// go into the same prologue, and `close_clamps` ends it at the next barrier point with one
-    /// compute-to-indirect barrier. As the staged mode's epoch prologue (`close_epoch`), and as D3D12
-    /// requires: the arguments are final at the epoch's barrier (an earlier writer needs a transition
-    /// to INDIRECT_ARGUMENT), so every clamp of the epoch may run right after it. An inline clamp
-    /// instead cost every indirect op a compute dispatch, a CS-to-indirect drain, the end of its
-    /// render pass and an attachment barrier for the next draw (learnings perf-spikes.md, hand-off 6).
-    /// Returns the buffer to record the clamp dispatch into (not `self.cb`) and whether it is `cb`
-    /// itself (the in-line fallback: the caller then orders the clamp before the op with a barrier).
-    pub(crate) fn clamp_prologue(&mut self, cb: vk::CommandBuffer) -> (vk::CommandBuffer, bool) {
-        if let Some(p) = self.clamp_pro {
-            return (p, false);
-        }
-        unsafe {
-            if !self.epoch_copies.is_empty() {
-                // Deliberate fallback: this epoch's descriptor copies go before `cb` (close_epoch),
-                // so a prologue after part of it would split the epoch from its copies. Direct mode
-                // stages copies only for buffers without a CPU mapping (`queue_write`); counted.
-                self.note("ExecuteIndirect clamp in line (the epoch has staged descriptor copies)", String::new);
-                self.end_pass(cb);
-                self.vk.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.clamp.0);
-                self.bound.0 = vk::CommandBuffer::null();
-                return (cb, true);
-            }
-            self.end_pass(cb);
-            self.mark(cb, "end");
-            self.ts(cb);
-            self.vk.end(cb);
-            self.ended.push(cb);
-            let pro = self.vk.new_cb();
-            self.vk.cmd_bind_pipeline(pro, vk::PipelineBindPoint::COMPUTE, self.clamp.0);
-            // Its place in submission order is taken now; it is ended before the list is.
-            self.ended.push(pro);
-            let body = self.vk.new_cb();
-            self.bound.0 = vk::CommandBuffer::null();
-            self.cb = Some(body);
-            self.ts(body);
-            self.cb_gen += 1;
-            self.mark(body, "other (list start, non-op commands)");
-            self.clamp_pro = Some(pro);
-            self.wrote_after_pro = false;
-            self.sync_stats.clamp_prologues += 1;
-            (pro, false)
+    /// Precise mode (direct and staged): returns the command buffer that holds ExecuteIndirect
+    /// argument clamps with the clamp pipeline bound. Consecutive indirect ops with no intervening
+    /// shader/transfer writes share one clamp prologue; an intervening write splits a fresh clamp
+    /// prologue (with a leading write->compute barrier) after the current body.
+    pub(crate) fn clamp_prologue(&mut self, cb: vk::CommandBuffer) -> vk::CommandBuffer {
+        match self.epoch_clamp.plan_clamp(self.clamp_pro.is_some()) {
+            ClampAction::Reuse => self.clamp_pro.unwrap(),
+            ClampAction::Open { close_prev, flush_body, leading_barrier } => unsafe {
+                if flush_body {
+                    self.end_pass(cb);
+                }
+                if close_prev {
+                    self.close_clamps();
+                }
+                if flush_body {
+                    self.mark(cb, "end");
+                    self.ts(cb);
+                    self.vk.end(cb);
+                    self.ended.push(cb);
+                }
+                let pro = self.vk.new_cb();
+                if leading_barrier {
+                    self.clamp_lead_barrier(pro);
+                }
+                self.vk.cmd_bind_pipeline(pro, vk::PipelineBindPoint::COMPUTE, self.clamp.0);
+                // Its place in submission order is taken now; it is ended before the list is.
+                self.ended.push(pro);
+                if flush_body {
+                    let body = self.vk.new_cb();
+                    self.bound.0 = vk::CommandBuffer::null();
+                    self.cb = Some(body);
+                    self.ts(body);
+                    self.cb_gen += 1;
+                    self.mark(body, "other (list start, non-op commands)");
+                }
+                self.clamp_pro = Some(pro);
+                self.sync_stats.clamp_prologues += 1;
+                pro
+            },
         }
     }
 
@@ -339,6 +404,7 @@ impl VulkanBackend {
             self.ts(body);
             self.cb_gen += 1;
             self.mark(body, "other (list start, non-op commands)");
+            self.epoch_clamp.cb_dirty = false;
         }
         self.sync_stats.clamp_verifies += 1;
     }
@@ -349,6 +415,17 @@ impl VulkanBackend {
         let Some(pro) = self.clamp_pro.take() else { return };
         self.clamp_barrier(pro);
         self.vk.end(pro);
+    }
+
+    /// Same-epoch shader/transfer writes before a clamp prologue reads/writes the argument buffer.
+    pub(crate) fn clamp_lead_barrier(&mut self, cb: vk::CommandBuffer) {
+        let b = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
+        unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
+        self.sync_stats.barriers += 1;
     }
 
     /// Clamp writes (compute) before indirect argument reads.
@@ -428,5 +505,179 @@ mod tests {
         assert_eq!(unsafe { std::slice::from_raw_parts(dst.ptr, 64) }, expected);
         dev.free_buf(dst);
         dev.free_buf(src);
+    }
+
+    /// Minimal recorder driving the production `EpochClampState` to verify CB ordering.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum RecCb {
+        Pro(Vec<&'static str>),
+        Body(Vec<&'static str>),
+        ClampPro(Vec<&'static str>),
+    }
+
+    struct EpochHarness {
+        state: EpochClampState,
+        ended: Vec<RecCb>,
+        body: Vec<&'static str>,
+        clamp_pro_idx: Option<usize>,
+        copies: Vec<&'static str>,
+    }
+
+    impl EpochHarness {
+        fn new() -> Self {
+            Self { state: EpochClampState::default(), ended: vec![], body: vec![], clamp_pro_idx: None, copies: vec![] }
+        }
+
+        fn copy_desc(&mut self, tag: &'static str) {
+            self.copies.push(tag);
+        }
+
+        fn op(&mut self, class: &'static str, tag: &'static str) {
+            let (_, acc) = VulkanBackend::class_scope(class);
+            let writes_mem = acc.intersects(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE);
+            self.state.note_op(class == crate::INDIRECT_CLASS, writes_mem, self.clamp_pro_idx.is_some());
+            self.body.push(tag);
+        }
+
+        fn close_clamps(&mut self) {
+            if let Some(idx) = self.clamp_pro_idx.take()
+                && let RecCb::ClampPro(cmds) = &mut self.ended[idx]
+            {
+                cmds.push("ClampBarrier");
+            }
+        }
+
+        fn indirect(&mut self, clamp_tag: &'static str, op_class: &'static str, op_tag: &'static str) {
+            // Mirrors `execute_indirect`: `pre_op(INDIRECT_CLASS)` -> `clamp_prologue` -> inner op.
+            self.state.note_op(true, false, self.clamp_pro_idx.is_some());
+            let pro_idx = match self.state.plan_clamp(self.clamp_pro_idx.is_some()) {
+                ClampAction::Reuse => self.clamp_pro_idx.unwrap(),
+                ClampAction::Open { close_prev, flush_body, leading_barrier } => {
+                    if close_prev {
+                        self.close_clamps();
+                    }
+                    if flush_body {
+                        self.ended.push(RecCb::Body(std::mem::take(&mut self.body)));
+                    }
+                    let mut cmds = vec![];
+                    if leading_barrier {
+                        cmds.push("LeadBarrier");
+                    }
+                    let idx = self.ended.len();
+                    self.ended.push(RecCb::ClampPro(cmds));
+                    self.clamp_pro_idx = Some(idx);
+                    idx
+                }
+            };
+            if let RecCb::ClampPro(cmds) = &mut self.ended[pro_idx] {
+                cmds.push(clamp_tag);
+            }
+            self.state.in_indirect = true;
+            self.op(op_class, op_tag);
+            self.state.in_indirect = false;
+        }
+
+        fn close_epoch(&mut self) {
+            self.close_clamps();
+            let epoch_start = self.state.epoch_start;
+            let copies = std::mem::take(&mut self.copies);
+            assert!(epoch_start <= self.ended.len());
+            let body = std::mem::take(&mut self.body);
+            if !copies.is_empty() {
+                self.ended.insert(epoch_start, RecCb::Pro(copies));
+            }
+            self.ended.push(RecCb::Body(body));
+            self.state.reset_epoch(self.ended.len(), false);
+        }
+    }
+
+    #[test]
+    fn staged_shader_write_before_indirects_orders_pro_body_clamp_body() {
+        let mut h = EpochHarness::new();
+        h.copy_desc("Copy_Desc");
+        h.op("op: dispatch", "ShaderWrite");
+        h.indirect("Clamp_1", "op: draw", "Indirect_1");
+        h.indirect("Clamp_2", "op: draw", "Indirect_2");
+        h.close_epoch();
+        assert_eq!(h.ended, vec![
+            RecCb::Pro(vec!["Copy_Desc"]),
+            RecCb::Body(vec!["ShaderWrite"]),
+            RecCb::ClampPro(vec!["LeadBarrier", "Clamp_1", "Clamp_2", "ClampBarrier"]),
+            RecCb::Body(vec!["Indirect_1", "Indirect_2"]),
+        ]);
+    }
+
+    #[test]
+    fn mid_epoch_shader_write_splits_clamp_prologues_in_order() {
+        let mut h = EpochHarness::new();
+        h.indirect("Clamp_1", "op: dispatch", "Indirect_1");
+        h.op("op: dispatch", "ShaderWrite");
+        h.indirect("Clamp_2", "op: dispatch", "Indirect_2");
+        h.close_epoch();
+        assert_eq!(h.ended, vec![
+            RecCb::ClampPro(vec!["Clamp_1", "ClampBarrier"]),
+            RecCb::Body(vec!["Indirect_1", "ShaderWrite"]),
+            RecCb::ClampPro(vec!["LeadBarrier", "Clamp_2", "ClampBarrier"]),
+            RecCb::Body(vec!["Indirect_2"]),
+        ]);
+    }
+
+    #[test]
+    fn mid_epoch_buffer_copy_splits_clamp_prologues_identically() {
+        let mut h = EpochHarness::new();
+        h.indirect("Clamp_1", "op: draw", "Indirect_1");
+        h.op("op: copy", "CopyBuffer");
+        h.indirect("Clamp_2", "op: draw", "Indirect_2");
+        h.close_epoch();
+        assert_eq!(h.ended, vec![
+            RecCb::ClampPro(vec!["Clamp_1", "ClampBarrier"]),
+            RecCb::Body(vec!["Indirect_1", "CopyBuffer"]),
+            RecCb::ClampPro(vec!["LeadBarrier", "Clamp_2", "ClampBarrier"]),
+            RecCb::Body(vec!["Indirect_2"]),
+        ]);
+    }
+
+    #[test]
+    fn consecutive_indirects_without_writes_batch_into_one_clamp_prologue() {
+        let mut h = EpochHarness::new();
+        h.indirect("Clamp_1", "op: draw", "Indirect_1");
+        h.indirect("Clamp_2", "op: draw", "Indirect_2");
+        h.indirect("Clamp_3", "op: dispatch", "Indirect_3");
+        h.close_epoch();
+        assert_eq!(h.ended, vec![
+            RecCb::ClampPro(vec!["Clamp_1", "Clamp_2", "Clamp_3", "ClampBarrier"]),
+            RecCb::Body(vec!["Indirect_1", "Indirect_2", "Indirect_3"]),
+        ]);
+    }
+
+    #[test]
+    fn leading_copy_desc_then_indirect_skips_empty_body0_and_lead_barrier() {
+        let mut h = EpochHarness::new();
+        h.copy_desc("Copy_Desc");
+        h.indirect("Clamp_1", "op: draw", "Indirect_1");
+        h.close_epoch();
+        assert_eq!(h.ended, vec![
+            RecCb::Pro(vec!["Copy_Desc"]),
+            RecCb::ClampPro(vec!["Clamp_1", "ClampBarrier"]),
+            RecCb::Body(vec!["Indirect_1"]),
+        ]);
+    }
+
+    #[test]
+    fn second_epoch_inserts_prologue_at_epoch_start_after_first_epoch() {
+        let mut h = EpochHarness::new();
+        h.op("op: draw", "Epoch0_Draw");
+        h.close_epoch();
+        h.copy_desc("Copy_Desc_1");
+        h.op("op: clear", "ClearUav");
+        h.indirect("Clamp_1", "op: dispatch", "Indirect_1");
+        h.close_epoch();
+        assert_eq!(h.ended, vec![
+            RecCb::Body(vec!["Epoch0_Draw"]),
+            RecCb::Pro(vec!["Copy_Desc_1"]),
+            RecCb::Body(vec!["ClearUav"]),
+            RecCb::ClampPro(vec!["LeadBarrier", "Clamp_1", "ClampBarrier"]),
+            RecCb::Body(vec!["Indirect_1"]),
+        ]);
     }
 }
