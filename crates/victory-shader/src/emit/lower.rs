@@ -5225,17 +5225,18 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether `v` is a register no program reads as a number: a descriptor dword without
-    /// a host value ([`Self::stale`]), a lane mask's dword (outside compute, where a ballot
-    /// gives the mask as data), or a join of only such values. Compiled code joins numbers
-    /// with numbers: where one of these meets numbers at a join, the register is dead on
-    /// that path (a variable set in one arm of a branch, its use behind a flag kept in a
-    /// VGPR).
-    fn dead(&self, v: Value, seen: &mut Vec<Value>) -> bool {
+    /// a host value ([`Self::stale`]), a lane mask's dword (when `include_masks` is true and
+    /// outside compute, where a ballot gives the mask as data), or a join of only such values.
+    /// Compiled code joins numbers with numbers: where one of these meets numbers at a join,
+    /// the register is dead on that path (a variable set in one arm of a branch, its use behind
+    /// a flag kept in a VGPR).
+    fn dead(&self, v: Value, seen: &mut Vec<Value>, include_masks: bool) -> bool {
         if self.stale.contains(&v) {
             return true;
         }
         let st = self.x.st;
-        if self.mask_data != MaskData::Console
+        if include_masks
+            && self.mask_data != MaskData::Console
             && (st.masks.contains_key(&v) || st.highs.contains_key(&v))
         {
             return true;
@@ -5250,7 +5251,7 @@ impl<'a> Lower<'a> {
         self.x.p.blocks[b].phis[i]
             .args
             .iter()
-            .all(|&a| self.dead(a, seen))
+            .all(|&a| self.dead(a, seen, include_masks))
     }
 
     /// `s_bcnt1_i32_b*` of the lanes that differ from the first lane's value:
@@ -12747,11 +12748,19 @@ impl<'a> Lower<'a> {
                 .phi_masks
                 .get(&phi.value)
                 .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
+            let has_live = phi
+                .args
+                .iter()
+                .any(|&a| !self.dead(a, &mut Vec::new(), false));
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                let x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
+                let x = if has_live && self.dead(phi.args[n], &mut Vec::new(), false) {
+                    self.s.m.bool(false)
+                } else {
+                    self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?
+                };
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);
@@ -12795,7 +12804,7 @@ impl<'a> Lower<'a> {
                 let x = match (self.vals.get(&arg).copied(), bit) {
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     (Some(Val::Missing(_)) | None, false)
-                        if numbers && self.dead(arg, &mut Vec::new()) =>
+                        if numbers && self.dead(arg, &mut Vec::new(), true) =>
                     {
                         self.s.m.i32(0)
                     }

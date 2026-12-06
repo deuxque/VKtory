@@ -175,3 +175,122 @@ fn native_all_lanes() -> NativeProgram {
         0xBF81_0000, // s_endpgm
     ])
 }
+
+fn cbv_mask_join_program(read_cbv_directly: bool) -> NativeProgram {
+    // Table root param at s0, constant s1.
+    // If s1 == 0: arm A loads a CBV descriptor into s[4:7] and reads dword 0 via s_buffer_load_dword.
+    // Else: arm B sets s6 to a lane mask via s_and_saveexec_b32.
+    // Join: s6 is a mask phi joining [stale CBV descriptor word 2, live lane mask];
+    // use s6 as a mask in s_andn2_b32 vcc_lo, exec_lo, s6 (or if read_cbv_directly, read s6 directly on arm A).
+    let words: Vec<u32> = if !read_cbv_directly {
+        vec![
+            0xBE85_0380, // 0x00: s_mov_b32 s5, 0 (hi of table addr s[0:1] -> use s[2:3])
+            0xBE82_0300, // 0x04: s_mov_b32 s2, s0
+            0xBE83_0380, // 0x08: s_mov_b32 s3, 0
+            0xBF06_8001, // 0x0c: s_cmp_eq_u32 s1, 0
+            0xBF85_0006, // 0x10: s_cbranch_scc1 +6 -> 0x2c (arm A)
+            // Arm B (0x14..0x2c): set s6 to a lane mask, jump to join (0x44)
+            0x7D94_0080, // 0x14: v_cmp_ne_u32 vcc_lo, 0, v0
+            0xBE86_3C6A, // 0x18: s_and_saveexec_b32 s6, vcc_lo
+            0xBEFE_0306, // 0x1c: s_mov_b32 exec_lo, s6
+            0xBF82_0005, // 0x20: s_branch +5 -> 0x38 (join)
+            0xBF80_0000, // 0x24: s_nop 0
+            0xBF80_0000, // 0x28: s_nop 0
+            // Arm A (0x2c..0x38): load CBV descriptor into s[4:7], read CBV via s_buffer_load_dword
+            0xF408_0101,
+            0xFA00_0000, // 0x2c: s_load_dwordx4 s[4:7], s[2:3], 0x0
+            0xF420_0202,
+            0xFA00_0000, // 0x34: s_buffer_load_dword s8, s[4:7], 0x0 -> wait: 0x34+8=0x3c!
+            // Join (0x3c): s6 joins [arm B lane mask, arm A stale CBV word 2]
+            0x896A_067E, // 0x3c: s_andn2_b32 vcc_lo, exec_lo, s6
+            0xBF87_0001, // 0x40: s_cbranch_vccnz +1 -> 0x48
+            0xBF80_0000, // 0x44: s_nop 0
+            0xBF81_0000, // 0x48: s_endpgm
+        ]
+    } else {
+        vec![
+            0xBE82_0300, // s_mov_b32 s2, s0
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xF408_0101,
+            0xFA00_0000, // s_load_dwordx4 s[4:7], s[2:3], 0x0
+            0xF420_0202,
+            0xFA00_0000, // s_buffer_load_dword s8, s[4:7], 0x0
+            0x7E02_0206, // v_mov_b32 v1, s6 (directly reads CBV descriptor word as data)
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1 (observable side effect)
+            0xBF81_0000, // s_endpgm
+        ]
+    };
+    let mut prog = native(&words);
+    if let StageIo::Cs(ref mut cs) = prog.io {
+        cs.rsrc2 |= 1 << 15;
+    }
+    prog.layout = vec![
+        crate::RootParam {
+            root: crate::RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        },
+        crate::RootParam {
+            root: crate::RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 1,
+            slot: 0,
+        },
+    ];
+    prog
+}
+
+#[test]
+fn mask_join_ignores_stale_cbv_descriptor_arm() {
+    let mut prog = cbv_mask_join_program(false);
+    // Fix s_branch +5 (0x20 -> 0x3c is +6 dwords)
+    let mut w: Vec<u32> = prog.code.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    w[8] = 0xBF82_0006; // 0x20 + 4 + 6*4 = 0x3c
+    prog.code = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let (p, st) = parts(&prog);
+    let res = resource::track(&p, &prog.layout, HwStage::Cs, Some(&st)).expect("resource");
+    let io = io::raise(&p, &prog).expect("io");
+    let out = lower(&Parts {
+        native: &prog,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    });
+    assert!(out.is_ok(), "mask join with stale CBV descriptor arm must lower cleanly: {:?}", out.err());
+}
+
+#[test]
+fn cbv_descriptor_read_directly_as_data_still_rejected() {
+    let prog = cbv_mask_join_program(true);
+    let (p, st) = parts(&prog);
+    let res = resource::track(&p, &prog.layout, HwStage::Cs, Some(&st)).expect("resource");
+    let io = io::raise(&p, &prog).expect("io");
+    let err = lower(&Parts {
+        native: &prog,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+    .err()
+    .expect("direct read of CBV descriptor word as data must still fail");
+    assert!(
+        matches!(err, crate::ShaderError::Unsupported { what: "a constant buffer's descriptor read as data", .. }),
+        "unexpected error: {err:?}"
+    );
+}
