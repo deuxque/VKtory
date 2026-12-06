@@ -15,6 +15,9 @@
 
 use std::fmt;
 
+#[cfg(target_arch = "x86_64")]
+mod bc7_fast;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
@@ -80,6 +83,8 @@ struct Bc7Ix {
 
 /// The format's constant tables.
 pub struct Tables {
+    #[cfg(target_arch = "x86_64")]
+    packed_bc7: std::sync::OnceLock<(Vec<bc7_fast::Control>, Vec<bc7_fast::History>)>,
     freq: [[u32; BUCKETS]; MODELS],
     /// Each bucket's first slot; 65536 past the model's last, and one more
     /// 65536 at the end so a bucket always has a next start.
@@ -241,6 +246,8 @@ impl Tables {
             })
             .collect();
         Ok(Tables {
+            #[cfg(target_arch = "x86_64")]
+            packed_bc7: std::sync::OnceLock::new(),
             freq,
             start,
             bucket,
@@ -295,7 +302,14 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
         5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
         6 => BC6_HISTORY.with_borrow_mut(|history| bc6(records, out, &t.bc6, history)),
-        _ => BC7_HISTORY.with_borrow_mut(|history| bc7(records, out, t, history)),
+        _ => {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("bmi2") {
+                return BC7_FAST_HISTORY
+                    .with_borrow_mut(|history| bc7_packed(records, out, t, history));
+            }
+            BC7_HISTORY.with_borrow_mut(|history| bc7(records, out, t, history))
+        }
     }
 }
 
@@ -782,6 +796,32 @@ thread_local! {
     /// entries from a longer prior decode are never observed.
     static BC7_HISTORY: std::cell::RefCell<Vec<(Bc7Ep, Bc7Ix)>> =
         std::cell::RefCell::new(vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY]);
+    #[cfg(target_arch = "x86_64")]
+    static BC7_FAST_HISTORY: std::cell::RefCell<[bc7_fast::History; HISTORY]> =
+        std::cell::RefCell::new([bc7_fast::History::default(); HISTORY]);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn bc7_packed<'a>(
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    t: &Tables,
+    history: &mut [bc7_fast::History; HISTORY],
+) -> Result<(), Error> {
+    let (controls, dictionary) = t.packed_bc7.get_or_init(|| {
+        (
+            t.ctrl7.iter().copied().map(bc7_fast::Control::new).collect(),
+            t.bc7.iter().map(bc7_fast::History::from_dictionary).collect(),
+        )
+    });
+    for (i, (s, block)) in records.zip(out).enumerate() {
+        let record: &[u8; 32] = s.try_into().unwrap();
+        // SAFETY: callers check `is_x86_feature_detected!("bmi2")` at runtime.
+        unsafe {
+            bc7_fast::decode_block(i, record, block, controls, dictionary, history)?;
+        }
+    }
+    Ok(())
 }
 
 fn bc7<'a>(
@@ -1825,5 +1865,92 @@ mod tests {
             .unwrap();
             assert_eq!(got6, want6, "BC6 mismatch for blocks={blocks_n} seed={seed}");
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn bmi2_bc7_matches_scalar_across_all_modes_and_counts() {
+        if !std::arch::is_x86_feature_detected!("bmi2") {
+            return;
+        }
+        let mut t = Tables::parse(&tables()).unwrap();
+        // Populate ctrl7 with valid control words covering every BC7 mode 0..=7,
+        // rotations, and partition indices, plus an unused control slot (0).
+        let mode_ctrls: [u16; 8] = [
+            0x01c0, // mode 0: 3 subsets, part 1
+            0x0381, // mode 1: 2 subsets, part 3
+            0x05c2, // mode 2: 3 subsets, part 5
+            0x0783, // mode 3: 2 subsets, part 7
+            0x006c, // mode 4: 1 subset, rot 1, idx_mode 1
+            0x0055, // mode 5: 1 subset, rot 2
+            0x0046, // mode 6: 1 subset
+            0x0987, // mode 7: 2 subsets, part 9
+        ];
+        for (slot, c) in t.ctrl7.iter_mut().enumerate() {
+            *c = if slot % 17 == 16 { 0 } else { mode_ctrls[slot % 8] };
+        }
+        // Populate non-zero BC7 dictionary entries with varying index bit widths.
+        for (idx, (ep, ix)) in t.bc7.iter_mut().enumerate() {
+            let ctrl = mode_ctrls[idx % 8];
+            ep.ctrl = ctrl;
+            for r in 0..3 {
+                for c in 0..8 {
+                    ep.rows[r][c] = (((idx * 37 + r * 13 + c * 7) & 0xff) as u16) << 8;
+                }
+            }
+            ix.bits = BC7_INDEX[usize::from(ctrl & 7)];
+            for set in 0..2 {
+                if ix.bits[set] != 0 {
+                    let mask = (1i16 << ix.bits[set]) - 1;
+                    for p in 0..16 {
+                        ix.ix[set][p] = ((idx + p * 3 + set) as i16) & mask;
+                    }
+                }
+            }
+        }
+        // 1) Multi-block valid stream across all 8 modes, varying block counts.
+        for count in [1usize, 4, 63, 256, 300] {
+            let records: Vec<Vec<u8>> = (0..count)
+                .map(|i| {
+                    let mut r = vec![0u8; 32];
+                    let slot = (i % 16) as u16; // always valid (not % 17 == 16)
+                    r[0] = (i % 7) as u8;
+                    r[1] = (i / 7 % 13) as u8;
+                    r[2] = (i % 3) as u8;
+                    r[3] = (i % 5) as u8;
+                    for (k, b) in r.iter_mut().enumerate().take(30).skip(4) {
+                        *b = ((i as u32).wrapping_mul(0x9e37_79b9) >> (k % 24)) as u8;
+                    }
+                    r[30] = (slot & 31) as u8;
+                    r[31] = (slot >> 5) as u8;
+                    r
+                })
+                .collect();
+            let mut want = vec![0u8; count * 16];
+            let mut got = vec![0u8; count * 16];
+            let mut h_scalar = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+            let mut h_fast = [bc7_fast::History::default(); HISTORY];
+            bc7(records.iter().map(Vec::as_slice), want.chunks_exact_mut(16), &t, &mut h_scalar)
+                .unwrap();
+            bc7_packed(
+                records.iter().map(Vec::as_slice),
+                got.chunks_exact_mut(16),
+                &t,
+                &mut h_fast,
+            )
+            .unwrap();
+            assert_eq!(got, want, "BC7 BMI2 vs scalar mismatch for count={count}");
+        }
+        // 2) Unused control code (slot 16) must produce identical error.
+        let mut bad = vec![0u8; 32];
+        bad[30] = 16;
+        let mut out_s = [0u8; 16];
+        let mut out_f = [0u8; 16];
+        let mut h_s = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+        let mut h_f = [bc7_fast::History::default(); HISTORY];
+        let err_s = bc7(std::iter::once(bad.as_slice()), std::iter::once(out_s.as_mut_slice()), &t, &mut h_s);
+        let err_f = bc7_packed(std::iter::once(bad.as_slice()), std::iter::once(out_f.as_mut_slice()), &t, &mut h_f);
+        assert_eq!(err_s, err_f);
+        assert!(err_f.is_err());
     }
 }
