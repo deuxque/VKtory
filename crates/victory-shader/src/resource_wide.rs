@@ -147,6 +147,24 @@ impl<'a> Tracer<'a> {
         t
     }
 
+    /// Checks whether `conds` can hold on a lane reaching `reach`, testing `conds` alone first so
+    /// a large outer `reach` BDD (common under `structure_wide`) cannot exhaust `MAX_MEET` when
+    /// `conds` is already locally unsatisfiable. Mathematically sound: `¬∃(conds) ⇒ ¬∃(reach ∧ conds)`.
+    pub(super) fn meet_under(
+        &self,
+        lanes: &Structured,
+        reach: (Bool, bool),
+        conds: &[(Bool, bool)],
+    ) -> bool {
+        if !self.meet(lanes, conds) {
+            return false;
+        }
+        let mut with_reach = Vec::with_capacity(conds.len() + 1);
+        with_reach.push(reach);
+        with_reach.extend_from_slice(conds);
+        self.meet(lanes, &with_reach)
+    }
+
     /// The one edge into the join `block` that lanes satisfying `known`
     /// can have taken, if the lanes' paths ([`Structured`]) rule out every
     /// other. For a scalar join inside a wave-wide region, also checks each
@@ -312,6 +330,68 @@ mod tests {
         let err = track_wide(&words, &[0]).expect_err("must not prune reachable bypass edge");
         assert!(
             matches!(err, ShaderError::Unsupported { what: "a descriptor neither loaded nor built", .. }),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    fn widened_waterfall_words() -> Vec<u32> {
+        let body = crate::resource::tests::WATERFALL_FETCHED_WAVE64;
+        // Insert an outer widened `s_cbranch_execz` after the per-lane `global_load`s (right
+        // before `s_mov_b64 s[20:21], exec`) that skips to `s_endpgm`.
+        let split = body
+            .iter()
+            .position(|&w| w == 0xBE94_047E)
+            .expect("s_mov_b64 s[20:21], exec");
+        let tail = &body[split..];
+        let skip = (tail.len() - 1) as u16;
+        let mut words = body[..split].to_vec();
+        words.extend_from_slice(&[
+            0x7D94_0080,                   // v_cmp_ne_u32 vcc, 0, v0
+            0xBE9E_246A,                   // s_and_saveexec_b64 s[30:31], vcc
+            0xBF88_0000 | u32::from(skip), // s_cbranch_execz +skip -> s_endpgm
+        ]);
+        words.extend_from_slice(tail);
+        words
+    }
+
+    #[test]
+    fn widened_outer_branch_preserves_waterfall_proof() {
+        let words = widened_waterfall_words();
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 256).unwrap();
+        let st = crate::structure::structure_wide(&p, &HashSet::from([0])).unwrap();
+        let layout = [param(RootType::Table, 0, 1), param(RootType::Table, 1, 1)];
+        let r = track(&p, &layout, HwStage::Cs, Some(&st))
+            .expect("waterfall nested in widened region must still prove");
+        assert_eq!(r.waterfall.compares.len(), 4);
+        assert_eq!(r.waterfall.reads.len(), 8);
+    }
+
+    #[test]
+    fn widened_waterfall_rejects_unselected_compare() {
+        // Drop the last `s_and_b64` combining the 4th `v_cmp_eq_u64` into `selected`: even with
+        // `meet_under` testing local unsatisfiability first, an omitted compare must still
+        // fail with SELECT.
+        let mut words = widened_waterfall_words();
+        let and_pos = words
+            .iter()
+            .rposition(|&w| w == 0x8796_1816) // s_and_b64 s[22:23], s[22:23], s[24:25]
+            .expect("find s_and_b64 in WATERFALL_FETCHED_WAVE64");
+        words[and_pos] = 0xBF80_0000; // s_nop 0
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 256).unwrap();
+        let st = crate::structure::structure_wide(&p, &HashSet::from([0])).unwrap();
+        let layout = [param(RootType::Table, 0, 1), param(RootType::Table, 1, 1)];
+        let err = track(&p, &layout, HwStage::Cs, Some(&st))
+            .expect_err("omitted compare in widened waterfall must still reject");
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    what: "a waterfall loop whose compares do not select the access's lanes",
+                    ..
+                }
+            ),
             "unexpected error: {err:?}"
         );
     }

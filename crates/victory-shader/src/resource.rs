@@ -1974,7 +1974,7 @@ impl<'a> Tracer<'a> {
             return Err(SELECT);
         }
         let reach = (lanes.reach[b], true);
-        let meet = |conditions: &[(Bool, bool)]| self.meet(lanes, conditions);
+        let meet = |conditions: &[(Bool, bool)]| self.meet_under(lanes, reach, conditions);
         let mut out = Waterfall::default();
         let mut required = vec![(remaining, true)];
         for (i, inst) in block.insts[..access].iter().enumerate() {
@@ -2032,7 +2032,7 @@ impl<'a> Tracer<'a> {
                 let Some(matched) = mask(inst.write(Reg::S(code)), inst.write(Reg::S(code + 1))) else {
                     continue;
                 };
-                if meet(&[reach, (selected, true), (matched, false)]) {
+                if meet(&[(selected, true), (matched, false)]) {
                     continue;
                 }
                 required.push((matched, true));
@@ -2045,20 +2045,20 @@ impl<'a> Tracer<'a> {
             }
         }
         if reads.iter().any(|v| !out.reads.contains(v))
-            || meet(&[reach, (selected, true), (remaining, false)])
+            || meet(&[(selected, true), (remaining, false)])
         {
             return Err(SELECT);
         }
         // The access must take every match.
-        required.extend([reach, (selected, false)]);
+        required.push((selected, false));
         if meet(&required) {
             return Err(SELECT);
         }
         // The retry must keep exactly the lanes that were eligible but did
         // not perform the access.
-        if meet(&[reach, (retry, true), (remaining, false)])
-            || meet(&[reach, (retry, true), (selected, true)])
-            || meet(&[reach, (remaining, true), (selected, false), (retry, false)])
+        if meet(&[(retry, true), (remaining, false)])
+            || meet(&[(retry, true), (selected, true)])
+            || meet(&[(remaining, true), (selected, false), (retry, false)])
         {
             return Err(RETRY);
         }
