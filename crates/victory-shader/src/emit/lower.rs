@@ -318,7 +318,7 @@ pub(super) struct Lower<'a> {
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
-    floats: HashMap<Value, V>,
+    pub(super) floats: HashMap<Value, V>,
     /// Cached native SM 6.2 `half` values `[low16, high16]` per SSA `Value`
     /// (`VICTORY_NATIVE_FP16=1`), avoiding pack/unpack round-trips between
     /// consecutive FP16 operations.
@@ -2505,7 +2505,7 @@ impl<'a> Lower<'a> {
         self.load_any_input(id, index + 1)
     }
 
-    fn i32_of(&mut self, v: Value) -> Result<V, Why> {
+    pub(super) fn i32_of(&mut self, v: Value) -> Result<V, Why> {
         match self.get(v)? {
             Val::I32(x) => Ok(x),
             Val::Bit(x) => Ok(self.s.m.cast(self.cur, Cast::ZExt, x, self.s.t.i32)),
@@ -4191,7 +4191,7 @@ impl<'a> Lower<'a> {
 
     /// The SDWA destination selection: a byte or word, and what the other
     /// bits get (0 zeros, 1 the sign above the field, 2 the old bits).
-    fn sdwa_dst(inst: &Inst) -> Option<(u8, u8)> {
+    pub(super) fn sdwa_dst(inst: &Inst) -> Option<(u8, u8)> {
         let Fields::Valu(v) = &inst.fields else {
             return None;
         };
@@ -8040,7 +8040,9 @@ impl<'a> Lower<'a> {
                     return float(self, a);
                 }
                 let a = s(self, 0)?;
-                int(self, a)
+                int(self, a)?;
+                self.propagate_mov_cache(inst, v, guard);
+                Ok(())
             }
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
             | "v_max_f32" | "v_min_f32" => {
@@ -8351,18 +8353,24 @@ impl<'a> Lower<'a> {
                 // Each source is f32, or with op_sel_hi the low (op_sel: high)
                 // f16 half; neg_hi is the absolute value here.
                 let mut xs = Vec::new();
+                let native_f16 = self.native_f16_on();
                 for i in 0..3 {
                     let op = v.src.get(i).ok_or("a missing operand")?;
                     let mut x = if v.opsel_hi >> i & 1 != 0 {
-                        let x = self.f16_operand(inst, op)?;
-                        let h = if v.opsel >> i & 1 != 0 {
-                            let k16 = self.s.m.i32(16);
-                            self.s.m.bin(c, Bin::LShr, x, k16)
+                        if native_f16 {
+                            let h = self.half_of_operand(inst, op, v.opsel >> i & 1 != 0)?;
+                            self.s.m.cast(c, Cast::FpExt, h, self.s.t.f32)
                         } else {
-                            x
-                        };
-                        self.s
-                            .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h])
+                            let x = self.f16_operand(inst, op)?;
+                            let h = if v.opsel >> i & 1 != 0 {
+                                let k16 = self.s.m.i32(16);
+                                self.s.m.bin(c, Bin::LShr, x, k16)
+                            } else {
+                                x
+                            };
+                            self.s
+                                .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h])
+                        }
                     } else {
                         let x = self.operand(inst, op)?;
                         self.as_float(x)
@@ -8386,6 +8394,9 @@ impl<'a> Lower<'a> {
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a mixed-precision result");
                 };
+                if native_f16 {
+                    return self.write_fma_mix_f16(inst, reg, r, name == "v_fma_mixhi_f16", guard);
+                }
                 let old = match inst.read(Reg::V(reg)) {
                     Some(o) => self.i32_of(o)?,
                     None => self.s.m.i32(0),
@@ -8536,7 +8547,9 @@ impl<'a> Lower<'a> {
                 }
                 let (a, bb) = (s(self, 0)?, s(self, 1)?);
                 let r = self.s.m.select(c, cond, bb, a);
-                int(self, r)
+                int(self, r)?;
+                self.propagate_cndmask_f16(inst, v, cond, guard);
+                Ok(())
             }
             "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32"
             | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => {
@@ -10172,7 +10185,10 @@ impl<'a> Lower<'a> {
                 self.s.m.cmp(c, pred::NE, bit, zero)
             }
             "f32" | "f16" => {
-                let (a, b) = if ty == "f16" {
+                let native_f16_cmp = ty == "f16" && self.native_f16_on();
+                let (a, b) = if native_f16_cmp {
+                    (self.half_src_f16(inst, 0)?, self.half_src_f16(inst, 1)?)
+                } else if ty == "f16" {
                     (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?)
                 } else {
                     (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?)
@@ -10213,7 +10229,11 @@ impl<'a> Lower<'a> {
                 } else if op == "f" || op == "tru" {
                     self.s.m.bool(op == "tru")
                 } else {
-                    let (na, nb) = (self.is_nan_f32(a), self.is_nan_f32(b));
+                    let (na, nb) = if native_f16_cmp {
+                        (self.is_nan_f16(a), self.is_nan_f16(b))
+                    } else {
+                        (self.is_nan_f32(a), self.is_nan_f32(b))
+                    };
                     let nan = self.s.m.bin(c, Bin::Or, na, nb);
                     // "not (a op b)": true for a NaN, else the opposite ordered test
                     let opposite = match op {
