@@ -24,6 +24,15 @@ pub(crate) fn dma_buf_fd(fd: i32) -> bool {
         .is_ok_and(|l| { let l = l.to_string_lossy(); l.starts_with("/dmabuf:") || l == "anon_inode:dmabuf" })
 }
 
+/// A pinned byte range `[off, off + len)` inside a `umem` chunk, returned by
+/// [`Memory::bind_sparse_image_spans`] and released by [`Memory::unpin_spans`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedSpan {
+    pub chunk_id: u32,
+    pub off: u64,
+    pub len: u64,
+}
+
 /// A chunk's Vulkan objects before they are booked (`Memory::make_chunk`, `Memory::enter_chunk`).
 pub(crate) struct RawChunk {
     pub(crate) memory: vk::DeviceMemory,
@@ -202,6 +211,109 @@ impl Memory {
         let end = off.saturating_add(len).min(c.size);
         c.pinned_spans.push((off, end));
         Some((c.memory, off, run.min(c.size - off), ty, c.kind, chunk_id, cpu_mapped))
+    }
+
+    /// Two-phase validate-then-pin opaque sparse image bind across one or more `umem` VRAM chunks.
+    ///
+    /// Phase 1 (read-only under `state`): walks `st.maps` across `[cpu, cpu + req.size)`, verifies
+    /// zero unmapped gaps, every extent is `Kind::Vram` with `!pending_destroy` and `mem_type_bits`
+    /// compatible, merges adjacent contiguous same-chunk extents, and checks `req.alignment` on
+    /// every `resource_offset`, `memory_offset`, and span `size` (`VUID-VkSparseMemoryBind-size-01098`).
+    /// Returns `None` with zero mutations if any check fails.
+    ///
+    /// Phase 2: pins every constituent span in `Chunk::pinned_spans`, queues
+    /// `VkSparseImageOpaqueMemoryBindInfo` on `umem`'s `sparse_queue` (ordered through `Order::tl`
+    /// so subsequent `vkback` submissions wait with zero CPU stalls), and returns `(spans, cpu_mapped)`.
+    pub fn bind_sparse_image_spans(
+        &self,
+        image: vk::Image,
+        cpu: usize,
+        req: vk::MemoryRequirements,
+    ) -> Option<(Vec<PinnedSpan>, bool)> {
+        if req.size == 0 {
+            return None;
+        }
+        let len_usize = usize::try_from(req.size).ok()?;
+        let end_cpu = cpu.checked_add(len_usize)?;
+        let align = req.alignment.max(1);
+        let _send = self.send_after();
+        let mut st = crate::lockwait::lock(&self.state).unwrap();
+
+        // Phase 1: validate every mapping slice covering [cpu, end_cpu) without mutating state.
+        let mut merged: Vec<(u32, vk::DeviceMemory, u64, u64)> = Vec::new();
+        let mut cur = cpu;
+        let mut all_cpu = true;
+        while cur < end_cpu {
+            let (&start, m) = st.maps.range(..=cur).next_back()?;
+            let map_end = start.checked_add(usize::try_from(m.len).ok()?)?;
+            if cur >= map_end {
+                return None;
+            }
+            let delta = (cur - start) as u64;
+            let take = ((map_end - cur) as u64).min((end_cpu - cur) as u64);
+            let chunk_off = m.chunk_off.checked_add(delta)?;
+            let c = st.chunks.get(&m.chunk)?;
+            if c.kind != Kind::Vram || c.pending_destroy || chunk_off.checked_add(take)? > c.size {
+                return None;
+            }
+            let ty = self.types[c.kind.index()]?;
+            if req.memory_type_bits & (1u32 << ty) == 0 {
+                return None;
+            }
+            all_cpu &= m.cpu;
+            let mut extended = false;
+            if let Some(last) = merged.last_mut() {
+                if last.0 == m.chunk && last.2 + last.3 == chunk_off {
+                    last.3 += take;
+                    extended = true;
+                }
+            }
+            if !extended {
+                merged.push((m.chunk, c.memory, chunk_off, take));
+            }
+            cur += take as usize;
+        }
+        let mut res_off = 0u64;
+        for &(_, _, chunk_off, span_len) in &merged {
+            if !res_off.is_multiple_of(align) || !chunk_off.is_multiple_of(align) {
+                return None;
+            }
+            if !span_len.is_multiple_of(align) && res_off + span_len != req.size {
+                return None;
+            }
+            res_off += span_len;
+        }
+        if res_off != req.size || merged.is_empty() {
+            return None;
+        }
+
+        // Phase 2: pin all constituent spans and queue opaque sparse image bind.
+        let mut spans = Vec::with_capacity(merged.len());
+        let mut binds = Vec::with_capacity(merged.len());
+        let mut offset = 0u64;
+        for (chunk_id, memory, chunk_off, span_len) in merged {
+            let c = st.chunks.get_mut(&chunk_id).expect("validated chunk exists");
+            c.pinned_spans.push((chunk_off, chunk_off + span_len));
+            spans.push(PinnedSpan { chunk_id, off: chunk_off, len: span_len });
+            binds.push(vk::SparseMemoryBind {
+                resource_offset: offset,
+                size: span_len,
+                memory,
+                memory_offset: chunk_off,
+                flags: vk::SparseMemoryBindFlags::empty(),
+            });
+            offset += span_len;
+        }
+        st.pending_image_binds.push((image, binds));
+        self.order.mark_dirty();
+        Some((spans, all_cpu))
+    }
+
+    /// Releases all chunk span pins acquired via [`Self::bind_sparse_image_spans`].
+    pub fn unpin_spans(&self, spans: &[PinnedSpan]) {
+        for s in spans {
+            self.unpin_chunk(s.chunk_id, s.off, s.len);
+        }
     }
 
     /// Releases one span pin acquired via [`Self::pin_memory`], flushes any deferred `free_piece`

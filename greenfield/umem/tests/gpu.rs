@@ -511,3 +511,199 @@ fn pinned_span_blocks_freelist_reuse_until_unpinned() {
     h.mem.decommit(&b4).unwrap();
     h.mem.decommit(&_b2).unwrap();
 }
+
+/// Multi-chunk opaque sparse image bind via `bind_sparse_image_spans`: clears a 1920x1080 color
+/// image spanning two distinct VRAM chunks, synchronised solely through `umem`'s `Order::tl`
+/// timeline semaphore (no CPU bind wait), verifies pixels from both chunks, and confirms deferred
+/// chunk destruction while pinned.
+#[test]
+fn sparse_image_binds_across_multiple_chunks_and_defers_free() {
+    use ash::vk;
+    let mut cfg = small_cfg();
+    cfg.chunk_size = 8 * MIB;
+    let h = harness(cfg);
+    let dev = h.mem.device();
+
+    // Two dedicated 6 MiB VRAM chunks (> small_cfg().chunk_size / 2 = 4 MiB) placed contiguously.
+    let base = window(12 * MIB);
+    let b0 = h.mem.commit(Kind::Vram, base, 6 * MIB).unwrap();
+    let b1 = h.mem.commit(Kind::Vram, base + (6 * MIB) as usize, 6 * MIB).unwrap();
+
+    // Note: VUID-VkImageCreateInfo-flags-00969 forbids SPARSE_ALIASED without SPARSE_RESIDENCY;
+    // opaque multi-chunk binding uses SPARSE_BINDING | ALIAS.
+    let flags = vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::ALIAS;
+    let ci = vk::ImageCreateInfo::default()
+        .flags(flags)
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk::Format::R8G8B8A8_UNORM)
+        .extent(vk::Extent3D { width: 1920, height: 1080, depth: 1 })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let img = unsafe { dev.create_image(&ci, None).unwrap() };
+    let req = unsafe { dev.get_image_memory_requirements(img) };
+    assert!(req.size > 6 * MIB && req.size <= 12 * MIB, "expected 1920x1080 RGBA8 to span both 6 MiB chunks, got {}", req.size);
+
+    let (spans, cpu_mapped) = h.mem.bind_sparse_image_spans(img, base, req).expect("bind_sparse_image_spans");
+    assert_eq!(spans.len(), 2, "expected 2 chunk spans");
+    assert_ne!(spans[0].chunk_id, spans[1].chunk_id, "spans must come from distinct chunks");
+    assert!(cpu_mapped);
+
+    // Host-cached GTT readback buffer for top + bottom row (2 x 16 x 4 bytes).
+    let rb_len = 64 * KIB;
+    let rb_addr = window(rb_len);
+    let rb = h.mem.commit(Kind::GttCached, rb_addr, rb_len).unwrap();
+    let (rb_buf, rb_off, _) = h.mem.gpu_address_of(rb_addr).expect("gpu_address_of rb");
+    unsafe { std::ptr::write_bytes(rb_addr as *mut u8, 0xAA, 512) };
+
+    let cb = unsafe {
+        let cbs = dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(h.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)).unwrap();
+        let cb = cbs[0];
+        dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).unwrap();
+        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+        let to_dst = vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .image(img)
+            .subresource_range(range);
+        dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_dst]);
+        let clear = vk::ClearColorValue { float32: [0.25, 0.5, 0.75, 1.0] };
+        dev.cmd_clear_color_image(cb, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &clear, &[range]);
+        let to_src = vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+            .image(img)
+            .subresource_range(range);
+        dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_src]);
+        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        let copies = [
+            vk::BufferImageCopy::default().buffer_offset(rb_off + 64).image_subresource(layers).image_offset(vk::Offset3D { x: 0, y: 0, z: 0 }).image_extent(vk::Extent3D { width: 16, height: 1, depth: 1 }),
+            vk::BufferImageCopy::default().buffer_offset(rb_off + 256).image_subresource(layers).image_offset(vk::Offset3D { x: 0, y: 1079, z: 0 }).image_extent(vk::Extent3D { width: 16, height: 1, depth: 1 }),
+        ];
+        dev.cmd_copy_image_to_buffer(cb, img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, rb_buf, &copies);
+        let mb = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ);
+        dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        dev.end_command_buffer(cb).unwrap();
+        cb
+    };
+
+    // Submit solely through umem::queue_submit (waits on Order::tl with zero CPU bind wait).
+    let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None).unwrap() };
+    h.mem.queue_submit(h.queue, &[cb], None, fence).unwrap();
+    unsafe {
+        dev.wait_for_fences(&[fence], true, 5_000_000_000).unwrap();
+        dev.destroy_fence(fence, None);
+        dev.free_command_buffers(h.pool, &[cb]);
+    }
+    // Verify top row (chunk 0) and bottom row (chunk 1) match [64, 128, 191, 255].
+    let check_px = |off: usize, label: &str| {
+        let px = unsafe { std::slice::from_raw_parts((rb_addr + off) as *const u8, 4) };
+        for (c, &want) in [64u8, 128, 191, 255].iter().enumerate() {
+            assert!(px[c].abs_diff(want) <= 1, "{label} channel {c}: got {}, want {want}", px[c]);
+        }
+    };
+    check_px(64, "top row (chunk 0)");
+    check_px(256, "bottom row (chunk 1)");
+
+    // Decommitting chunk 0 while pinned must defer its destruction.
+    let before_freed = h.mem.stats().chunks_freed;
+    h.mem.decommit(&b0).unwrap();
+    assert_eq!(h.mem.stats().chunks_freed, before_freed, "pinned chunk 0 must not be freed on decommit");
+
+    h.mem.wait_sparse_image(img);
+    unsafe { dev.destroy_image(img, None) };
+    h.mem.unpin_spans(&spans);
+    assert_eq!(h.mem.stats().chunks_freed, before_freed + 1, "deferred chunk 0 must be freed once unpinned");
+
+    h.mem.decommit(&b1).unwrap();
+    h.mem.decommit(&rb).unwrap();
+}
+
+/// A VA range with an unmapped hole or mixed VRAM+GTT must return `None` from
+/// `bind_sparse_image_spans` without leaking any chunk pins.
+#[test]
+fn sparse_image_rejects_gap_and_gtt_without_leaking_pins() {
+    use ash::vk;
+    let mut cfg = small_cfg();
+    cfg.chunk_size = 8 * MIB;
+    let h = harness(cfg);
+    let dev = h.mem.device();
+    let ci = vk::ImageCreateInfo::default()
+        .flags(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::ALIAS)
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk::Format::R8G8B8A8_UNORM)
+        .extent(vk::Extent3D { width: 1920, height: 1080, depth: 1 })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let img = unsafe { dev.create_image(&ci, None).unwrap() };
+    let req = unsafe { dev.get_image_memory_requirements(img) };
+
+    // 1) Hole: only first 6 MiB committed; tail is unmapped.
+    let base1 = window(12 * MIB);
+    let v0 = h.mem.commit(Kind::Vram, base1, 6 * MIB).unwrap();
+    assert!(h.mem.bind_sparse_image_spans(img, base1, req).is_none());
+    let freed_before = h.mem.stats().chunks_freed;
+    h.mem.decommit(&v0).unwrap();
+    assert_eq!(h.mem.stats().chunks_freed, freed_before + 1, "hole rejection must not leak a pin on chunk 0");
+
+    // 2) Mixed VRAM + GTT: second 6 MiB is GttCached.
+    let base2 = window(12 * MIB);
+    let v1 = h.mem.commit(Kind::Vram, base2, 6 * MIB).unwrap();
+    let g1 = h.mem.commit(Kind::GttCached, base2 + (6 * MIB) as usize, 6 * MIB).unwrap();
+    assert!(h.mem.bind_sparse_image_spans(img, base2, req).is_none());
+    let freed_before = h.mem.stats().chunks_freed;
+    h.mem.decommit(&v1).unwrap();
+    assert_eq!(h.mem.stats().chunks_freed, freed_before + 1, "VRAM+GTT rejection must not leak a pin on VRAM chunk");
+    h.mem.decommit(&g1).unwrap();
+
+    unsafe { dev.destroy_image(img, None) };
+}
+
+/// Calling `wait_sparse_image` before any flush removes an unsubmitted bind from
+/// `pending_image_binds` so destroying the image never leaves a dangling handle for `vkQueueBindSparse`.
+#[test]
+fn wait_sparse_image_cancels_unsubmitted_bind() {
+    use ash::vk;
+    let mut cfg = small_cfg();
+    cfg.chunk_size = 8 * MIB;
+    let h = harness(cfg);
+    let dev = h.mem.device();
+    let base = window(12 * MIB);
+    let b0 = h.mem.commit(Kind::Vram, base, 6 * MIB).unwrap();
+    let b1 = h.mem.commit(Kind::Vram, base + (6 * MIB) as usize, 6 * MIB).unwrap();
+    let ci = vk::ImageCreateInfo::default()
+        .flags(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::ALIAS)
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk::Format::R8G8B8A8_UNORM)
+        .extent(vk::Extent3D { width: 1920, height: 1080, depth: 1 })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let img = unsafe { dev.create_image(&ci, None).unwrap() };
+    let req = unsafe { dev.get_image_memory_requirements(img) };
+
+    let (spans, _) = h.mem.bind_sparse_image_spans(img, base, req).expect("bind_sparse_image_spans");
+    // Immediately cancel + destroy before any bind_wait / submit.
+    h.mem.wait_sparse_image(img);
+    unsafe { dev.destroy_image(img, None) };
+    h.mem.unpin_spans(&spans);
+    assert!(h.mem.wait_binds(5_000_000_000), "subsequent flush must succeed cleanly");
+
+    h.mem.decommit(&b0).unwrap();
+    h.mem.decommit(&b1).unwrap();
+}
