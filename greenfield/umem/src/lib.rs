@@ -22,7 +22,7 @@ mod fault;
 pub mod switches;
 mod mapping;
 mod chunk;
-pub use chunk::EXPORT;
+pub use chunk::{PinnedSpan, EXPORT};
 use chunk::{map_fd, Chunk, RawChunk};
 pub mod loud;
 pub mod timeline;
@@ -318,6 +318,10 @@ struct State {
     pools: HashMap<u64, PoolState>,
     windows: HashMap<u64, Window>,
     pending: Vec<(vk::Buffer, vk::SparseMemoryBind)>,
+    /// Queued opaque sparse image binds (`bind_sparse_image_spans`), flushed in the next batch.
+    pending_image_binds: Vec<(vk::Image, Vec<vk::SparseMemoryBind>)>,
+    /// Sparse image handles whose bind batch was prepared/submitted -> `Order::tl` batch serial.
+    in_flight_image_binds: HashMap<vk::Image, u64>,
     /// Title ranges of `pending` (start -> end): a range changed twice goes in a flush of its own.
     pending_ranges: BTreeMap<u64, u64>,
     /// Chunks freed once their unbinding flush ran (`binds::bury`).
@@ -369,7 +373,7 @@ impl State {
 
     fn new() -> State {
         State { next_block: 0, next_chunk: 0, blocks: HashMap::new(), maps: BTreeMap::new(), chunks: HashMap::new(),
-            pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), pending_ranges: BTreeMap::new(), graveyard: Vec::new(),
+            pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), pending_image_binds: Vec::new(), in_flight_image_binds: HashMap::new(), pending_ranges: BTreeMap::new(), graveyard: Vec::new(),
             by_kind: Default::default(), stats: Stats::default(),
             busy: BTreeMap::new(), busy_chunks: HashMap::new(), stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new() }
     }
@@ -390,6 +394,7 @@ pub struct Memory {
     queue_family: u32,
     has_budget: bool,
     capture_replay: bool,
+    sparse_aliased: bool,
     /// VK_KHR_present_id and VK_KHR_present_wait enabled with their features (full_features, offered).
     present_wait: bool,
     sparse_queue: vk::Queue,
@@ -482,9 +487,9 @@ impl Memory {
             let mut sup12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut sup = vk::PhysicalDeviceFeatures2::default().push_next(&mut sup12);
             instance.get_physical_device_features2(pdev, &mut sup);
-            let sparse_ok = {
+            let (sparse_ok, sparse_aliased) = {
                 let f = instance.get_physical_device_features(pdev);
-                f.sparse_binding == vk::TRUE && f.sparse_residency_buffer == vk::TRUE
+                (f.sparse_binding == vk::TRUE && f.sparse_residency_buffer == vk::TRUE, f.sparse_residency_aliased == vk::TRUE)
             };
             let capture_replay = sup12.buffer_device_address_capture_replay == vk::TRUE;
             // Timeline semaphores: sparse binds are ordered on the GPU (`binds`).
@@ -501,7 +506,7 @@ impl Memory {
                 qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(b).queue_priorities(&prio));
             }
             let feats = vk::PhysicalDeviceFeatures::default()
-                .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok);
+                .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok).sparse_residency_aliased(sparse_aliased);
             let (device, present_wait) = if cfg.full_features {
                 let mut g11 = vk::PhysicalDeviceVulkan11Features::default();
                 let mut g12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -649,7 +654,7 @@ impl Memory {
                 }
             }
             Ok(Memory {
-                cfg, drv, _entry: entry, instance, pdev, device, fdx, chunk_mode, maps_fd, queue_family: qf, has_budget, capture_replay, present_wait, sparse_queue, order, device_bias: 0.into(),
+                cfg, drv, _entry: entry, instance, pdev, device, fdx, chunk_mode, maps_fd, queue_family: qf, has_budget, capture_replay, sparse_aliased, present_wait, sparse_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(),
                 memory_of_miss_lookup: Default::default(), memory_of_miss_bounds: Default::default(),
@@ -665,6 +670,8 @@ impl Memory {
         self.device_bias.load(std::sync::atomic::Ordering::Relaxed)
     }
     pub fn has_capture_replay(&self) -> bool { self.capture_replay }
+    /// `sparseResidencyAliased` is enabled on the shared Vulkan device.
+    pub fn has_sparse_aliased(&self) -> bool { self.sparse_aliased }
     /// VK_KHR_present_id and VK_KHR_present_wait are enabled (vkback's display-interval trace).
     pub fn has_present_wait(&self) -> bool { self.present_wait }
     /// The device address asked for title address 0.

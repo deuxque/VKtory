@@ -1312,6 +1312,7 @@ impl VulkanBackend {
                         self.d.dev.destroy_image_view(v, None);
                     }
                     if let Some(i) = img {
+                        self.rtplace_before_destroy(i.image);
                         self.d.dev.destroy_image(i.image, None);
                         self.d.dev.free_memory(i.mem, None);
                         if let Some(p) = self.arena_of.remove(&i.image) {
@@ -4023,6 +4024,7 @@ impl Drop for VulkanBackend {
             for (_, v) in self.attach_cache.drain() {
                 self.d.dev.destroy_image_view(v, None);
             }
+            self.rtplace_wait_all_sparse();
             for (_, views, img) in self.retired.drain(..) {
                 for v in views {
                     self.d.dev.destroy_image_view(v, None);

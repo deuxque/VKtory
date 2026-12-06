@@ -108,14 +108,14 @@ impl VulkanBackend {
             .initial_layout(vk::ImageLayout::UNDEFINED);
         unsafe {
             let t0 = crate::tick::Tick::now();
-            let image = self.d.dev.create_image(&ci, None).map_err(|e| format!("create_image {desc:?}: {e}"))?;
+            let mut image = self.d.dev.create_image(&ci, None).map_err(|e| format!("create_image {desc:?}: {e}"))?;
             self.pf("img:   of which vkCreateImage", t0);
             let tq = crate::tick::Tick::now();
-            let req = self.d.dev.get_image_memory_requirements(image);
+            let mut req = self.d.dev.get_image_memory_requirements(image);
             self.pf("img:   of which vkGetImageMemoryRequirements", tq);
             let tq = crate::tick::Tick::now();
-            // Stage 2A opt-in: bind eligible optimal color RTs & UAV color textures in place over umem VRAM.
-            let rt_bind = self.try_bind_rt_in_place(id, desc, is_depth, image, req, key, addr)?;
+            // Stage 2A/2B opt-in: bind eligible optimal color RTs & UAV color textures in place over umem VRAM.
+            let rt_bind = self.try_bind_rt_in_place(id, desc, is_depth, &ci, &mut image, &mut req, key, addr)?;
             let in_place_rt = matches!(rt_bind, crate::rtplace::BindOutcome::Bound { .. });
             let skip_setup_transition = matches!(rt_bind, crate::rtplace::BindOutcome::Bound { deferred_init: true });
             let mem = if in_place_rt {

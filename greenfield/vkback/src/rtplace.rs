@@ -65,20 +65,17 @@ pub(crate) enum RtState {
     Initialized,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct PinnedRt {
-    chunk_id: u32,
-    off: u64,
-    end: u64,
+    spans: Vec<umem::PinnedSpan>,
+    sparse: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct RtEntry {
     image: vk::Image,
     aspect: vk::ImageAspectFlags,
-    chunk_id: u32,
-    off: u64,
-    end: u64,
+    spans: Vec<umem::PinnedSpan>,
     state: RtState,
 }
 
@@ -129,8 +126,12 @@ pub(crate) fn barrier_needs_discard(layout_before: u32, flags: u32) -> bool {
     layout_before == D3D12_LAYOUT_UNDEFINED || (flags & D3D12_TEXTURE_BARRIER_DISCARD) != 0
 }
 
-fn spans_overlap(a_chunk: u32, a_off: u64, a_end: u64, b_chunk: u32, b_off: u64, b_end: u64) -> bool {
-    a_chunk == b_chunk && a_off < b_end && b_off < a_end
+fn spans_overlap(a: umem::PinnedSpan, b: umem::PinnedSpan) -> bool {
+    a.chunk_id == b.chunk_id && a.off < b.off + b.len && b.off < a.off + a.len
+}
+
+fn any_span_overlaps(a: &[umem::PinnedSpan], b: &[umem::PinnedSpan]) -> bool {
+    a.iter().any(|&sa| b.iter().any(|&sb| spans_overlap(sa, sb)))
 }
 
 /// Resolves the title address for an in-place RT bind.
@@ -157,6 +158,8 @@ pub(crate) struct RtPlace {
     pending_discard: Vec<(vk::Image, vk::ImageAspectFlags)>,
     pub(crate) made: u64,
     pub(crate) made_bytes: u64,
+    pub(crate) sparse_made: u64,
+    pub(crate) sparse_made_bytes: u64,
     pub(crate) cpu_mapped: u64,
     pub(crate) gpu_only: u64,
     pub(crate) deferred_init: u64,
@@ -181,9 +184,9 @@ impl RtPlace {
         }
     }
 
-    /// True if any live, `kept_shown`, or retired-in-flight in-place image overlaps `(chunk_id, off..end)`.
-    pub(crate) fn overlaps_live(&self, chunk_id: u32, off: u64, end: u64) -> bool {
-        self.pinned.values().any(|p| spans_overlap(p.chunk_id, p.off, p.end, chunk_id, off, end))
+    /// True if any live, `kept_shown`, or retired-in-flight in-place image overlaps any span in `spans`.
+    pub(crate) fn overlaps_live(&self, spans: &[umem::PinnedSpan]) -> bool {
+        self.pinned.values().any(|p| any_span_overlaps(&p.spans, spans))
     }
 
     fn queue_discard(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags) {
@@ -230,10 +233,10 @@ impl RtPlace {
                     self.alias_activate_barriers += 1;
                 }
             } else if before != 0
-                && let Some(src) = self.by_id.get(&before).copied()
+                && let Some(src_spans) = self.by_id.get(&before).map(|e| e.spans.clone())
             {
                 for (&id, e) in &mut self.by_id {
-                    if id != before && spans_overlap(src.chunk_id, src.off, src.end, e.chunk_id, e.off, e.end) {
+                    if id != before && any_span_overlaps(&src_spans, &e.spans) {
                         e.state = RtState::PendingAliasDiscard;
                     }
                 }
@@ -289,9 +292,11 @@ impl RtPlace {
             .collect();
         let skip_str = if skips.is_empty() { String::new() } else { format!(", skips [{}]", skips.join(", ")) };
         format!(
-            "; rt_in_place: made {} ({} MB; cpu_mapped {}, gpu_only {}), pinned {}, deferred_init {}, discard_barriers {}, alias_activate_barriers {}, first_use_no_transition {}{skip_str}",
+            "; rt_in_place: made {} ({} MB; sparse {} ({} MB); cpu_mapped {}, gpu_only {}), pinned {}, deferred_init {}, discard_barriers {}, alias_activate_barriers {}, first_use_no_transition {}{skip_str}",
             self.made,
             self.made_bytes >> 20,
+            self.sparse_made,
+            self.sparse_made_bytes >> 20,
             self.cpu_mapped,
             self.gpu_only,
             self.pinned.len(),
@@ -309,15 +314,18 @@ impl VulkanBackend {
         self.live && self.rtplace.enabled && desc.flags & 5 != 0 && desc.flags & 2 == 0 && !is_depth
     }
 
-    /// Attempts to bind an optimal color RT or UAV color texture directly over its `umem` VRAM chunk.
+    /// Attempts to bind an optimal color RT or UAV color texture directly over its `umem` VRAM
+    /// chunk (Stage 2A), falling back to multi-chunk opaque sparse binding (`SPARSE_BINDING_BIT`,
+    /// Stage 2B) when the target spans multiple chunks (`run < req.size`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn try_bind_rt_in_place(
         &mut self,
         id: u64,
         desc: &ResourceDesc,
         is_depth: bool,
-        image: vk::Image,
-        req: vk::MemoryRequirements,
+        ci: &vk::ImageCreateInfo<'_>,
+        image: &mut vk::Image,
+        req: &mut vk::MemoryRequirements,
         key: Option<frame::texture::TexKey>,
         explicit_addr: Option<u64>,
     ) -> Result<BindOutcome, String> {
@@ -344,28 +352,68 @@ impl VulkanBackend {
             self.rtplace.skips[SkipReason::NotVramOrUnmapped as usize] += 1;
             return Ok(BindOutcome::Fallback);
         };
-        if let Err(r) = check_mem_fit(kind, mem_ty, off, run, req, title_size) {
-            tm.m.unpin_chunk(chunk_id, off, req.size);
-            self.rtplace.skips[r as usize] += 1;
-            return Ok(BindOutcome::Fallback);
-        }
-        if unsafe { self.d.dev.bind_image_memory(image, mem, off) }.is_err() {
-            tm.m.unpin_chunk(chunk_id, off, req.size);
-            self.rtplace.skips[SkipReason::RunAlignOrMemType as usize] += 1;
-            return Ok(BindOutcome::Fallback);
-        }
-        let end = off + req.size;
-        let deferred_init = self.rtplace.overlaps_live(chunk_id, off, end);
+        let (spans, sparse, cpu_mapped, bound_size) = match check_mem_fit(kind, mem_ty, off, run, *req, title_size) {
+            Ok(()) => {
+                if unsafe { self.d.dev.bind_image_memory(*image, mem, off) }.is_err() {
+                    tm.m.unpin_chunk(chunk_id, off, req.size);
+                    self.rtplace.skips[SkipReason::RunAlignOrMemType as usize] += 1;
+                    return Ok(BindOutcome::Fallback);
+                }
+                (vec![umem::PinnedSpan { chunk_id, off, len: req.size }], false, cpu_mapped, req.size)
+            }
+            Err(SkipReason::RunAlignOrMemType)
+                if kind == umem::Kind::Vram
+                    && run < req.size
+                    && off.is_multiple_of(req.alignment.max(1))
+                    && (req.memory_type_bits & (1 << mem_ty)) != 0
+                    && title_size.is_some_and(|t| req.size <= t) =>
+            {
+                tm.m.unpin_chunk(chunk_id, off, req.size);
+                // Stage 2B: recreate with SPARSE_BINDING (ALIAS already set; SPARSE_ALIASED requires
+                // SPARSE_RESIDENCY per VUID-VkImageCreateInfo-flags-00969 so is omitted here).
+                let mut sparse_ci = *ci;
+                sparse_ci.flags |= vk::ImageCreateFlags::SPARSE_BINDING;
+                let Ok(sparse_img) = (unsafe { self.d.dev.create_image(&sparse_ci, None) }) else {
+                    self.rtplace.skips[SkipReason::RunAlignOrMemType as usize] += 1;
+                    return Ok(BindOutcome::Fallback);
+                };
+                let req2 = unsafe { self.d.dev.get_image_memory_requirements(sparse_img) };
+                let bound = if title_size.is_some_and(|t| req2.size <= t) {
+                    tm.m.bind_sparse_image_spans(sparse_img, address as usize, req2)
+                } else {
+                    None
+                };
+                let Some((spans, sparse_cpu)) = bound else {
+                    unsafe { self.d.dev.destroy_image(sparse_img, None) };
+                    self.rtplace.skips[SkipReason::RunAlignOrMemType as usize] += 1;
+                    return Ok(BindOutcome::Fallback);
+                };
+                unsafe { self.d.dev.destroy_image(*image, None) };
+                *image = sparse_img;
+                *req = req2;
+                (spans, true, sparse_cpu, req2.size)
+            }
+            Err(r) => {
+                tm.m.unpin_chunk(chunk_id, off, req.size);
+                self.rtplace.skips[r as usize] += 1;
+                return Ok(BindOutcome::Fallback);
+            }
+        };
+        let deferred_init = self.rtplace.overlaps_live(&spans);
         let state = if deferred_init {
             self.rtplace.deferred_init += 1;
             RtState::Uninitialized
         } else {
             RtState::Initialized
         };
-        self.rtplace.pinned.insert(image, PinnedRt { chunk_id, off, end });
-        self.rtplace.by_id.insert(id, RtEntry { image, aspect: vk::ImageAspectFlags::COLOR, chunk_id, off, end, state });
+        self.rtplace.pinned.insert(*image, PinnedRt { spans: spans.clone(), sparse });
+        self.rtplace.by_id.insert(id, RtEntry { image: *image, aspect: vk::ImageAspectFlags::COLOR, spans, state });
         self.rtplace.made += 1;
-        self.rtplace.made_bytes += req.size;
+        self.rtplace.made_bytes += bound_size;
+        if sparse {
+            self.rtplace.sparse_made += 1;
+            self.rtplace.sparse_made_bytes += bound_size;
+        }
         if cpu_mapped {
             self.rtplace.cpu_mapped += 1;
         } else {
@@ -446,12 +494,33 @@ impl VulkanBackend {
         self.sync_stats.barriers += 1;
     }
 
-    /// Unpins the backing `umem` chunk span after `vkDestroyImage` has run past GPU retirement.
+    /// Ensures any pending/in-flight sparse bind for `image` has finished before `vkDestroyImage`.
+    pub(crate) fn rtplace_before_destroy(&self, image: vk::Image) {
+        if self.rtplace.pinned.get(&image).is_some_and(|p| p.sparse)
+            && let Some(tm) = self.tm.as_ref()
+        {
+            tm.m.wait_sparse_image(image);
+        }
+    }
+
+    /// Teardown: ensures all pending/in-flight sparse image binds have finished before `Drop`
+    /// destroys any images.
+    pub(crate) fn rtplace_wait_all_sparse(&self) {
+        if let Some(tm) = self.tm.as_ref() {
+            for (&img, p) in &self.rtplace.pinned {
+                if p.sparse {
+                    tm.m.wait_sparse_image(img);
+                }
+            }
+        }
+    }
+
+    /// Unpins the backing `umem` chunk spans after `vkDestroyImage` has run past GPU retirement.
     pub(crate) fn rtplace_freed(&mut self, image: vk::Image) {
         if let Some(p) = self.rtplace.pinned.remove(&image)
             && let Some(tm) = self.tm.as_ref()
         {
-            tm.m.unpin_chunk(p.chunk_id, p.off, p.end - p.off);
+            tm.m.unpin_spans(&p.spans);
         }
     }
 
@@ -459,7 +528,7 @@ impl VulkanBackend {
     pub(crate) fn rtplace_clear(&mut self) {
         if let Some(tm) = self.tm.as_ref() {
             for (_, p) in self.rtplace.pinned.drain() {
-                tm.m.unpin_chunk(p.chunk_id, p.off, p.end - p.off);
+                tm.m.unpin_spans(&p.spans);
             }
         } else {
             self.rtplace.pinned.clear();
@@ -495,10 +564,18 @@ mod tests {
         }
     }
 
+    fn span(chunk_id: u32, off: u64, end: u64) -> umem::PinnedSpan {
+        umem::PinnedSpan { chunk_id, off, len: end - off }
+    }
+
     fn insert_rt(rp: &mut RtPlace, id: u64, raw_img: u64, chunk_id: u32, off: u64, end: u64, state: RtState) {
+        insert_rt_spans(rp, id, raw_img, vec![span(chunk_id, off, end)], false, state);
+    }
+
+    fn insert_rt_spans(rp: &mut RtPlace, id: u64, raw_img: u64, spans: Vec<umem::PinnedSpan>, sparse: bool, state: RtState) {
         let img = vk::Image::from_raw(raw_img);
-        rp.pinned.insert(img, PinnedRt { chunk_id, off, end });
-        rp.by_id.insert(id, RtEntry { image: img, aspect: vk::ImageAspectFlags::COLOR, chunk_id, off, end, state });
+        rp.pinned.insert(img, PinnedRt { spans: spans.clone(), sparse });
+        rp.by_id.insert(id, RtEntry { image: img, aspect: vk::ImageAspectFlags::COLOR, spans, state });
     }
 
     #[test]
@@ -534,17 +611,47 @@ mod tests {
     fn overlaps_live_catches_active_and_retired_in_flight_spans() {
         let mut rp = RtPlace { enabled: true, ..Default::default() };
         insert_rt(&mut rp, 1, 0x101, 7, 0x10000, 0x30000, RtState::Initialized);
-        assert!(rp.overlaps_live(7, 0x20000, 0x40000));
-        assert!(!rp.overlaps_live(7, 0x30000, 0x40000));
-        assert!(!rp.overlaps_live(8, 0x10000, 0x30000));
+        assert!(rp.overlaps_live(&[span(7, 0x20000, 0x40000)]));
+        assert!(!rp.overlaps_live(&[span(7, 0x30000, 0x40000)]));
+        assert!(!rp.overlaps_live(&[span(8, 0x10000, 0x30000)]));
 
         // After `gone_id`, the image is retired-in-flight (still in `pinned`): overlap must still be detected!
         rp.gone_id(1);
-        assert!(rp.overlaps_live(7, 0x20000, 0x40000));
+        assert!(rp.overlaps_live(&[span(7, 0x20000, 0x40000)]));
 
         // Only after GPU retirement removes it from `pinned` is the span free.
         rp.pinned.remove(&vk::Image::from_raw(0x101));
-        assert!(!rp.overlaps_live(7, 0x20000, 0x40000));
+        assert!(!rp.overlaps_live(&[span(7, 0x20000, 0x40000)]));
+    }
+
+    #[test]
+    fn multi_span_overlaps_live_catches_second_and_third_chunk_active_and_retired() {
+        let mut rp = RtPlace { enabled: true, ..Default::default() };
+        let multi = vec![span(1, 0x0, 0x20000), span(2, 0x10000, 0x30000), span(3, 0x0, 0x10000)];
+        insert_rt_spans(&mut rp, 10, 0x201, multi, true, RtState::Initialized);
+        assert!(rp.overlaps_live(&[span(2, 0x20000, 0x40000)]), "overlap on 2nd chunk");
+        assert!(rp.overlaps_live(&[span(9, 0x0, 0x10000), span(3, 0x0, 0x10000)]), "overlap on 3rd chunk");
+        assert!(!rp.overlaps_live(&[span(2, 0x30000, 0x40000), span(4, 0x0, 0x10000)]));
+
+        // Retired-in-flight still blocks overlap on 2nd/3rd chunk.
+        rp.gone_id(10);
+        assert!(rp.overlaps_live(&[span(2, 0x20000, 0x40000)]));
+        assert!(rp.overlaps_live(&[span(3, 0x0, 0x10000)]));
+        rp.pinned.remove(&vk::Image::from_raw(0x201));
+        assert!(!rp.overlaps_live(&[span(2, 0x20000, 0x40000)]));
+    }
+
+    #[test]
+    fn wildcard_aliasing_marks_multi_span_alias_when_only_second_chunk_overlaps() {
+        let mut rp = RtPlace { enabled: true, ..Default::default() };
+        insert_rt_spans(&mut rp, 1, 0x301, vec![span(10, 0x0, 0x20000), span(20, 0x0, 0x20000)], true, RtState::Initialized);
+        insert_rt_spans(&mut rp, 2, 0x302, vec![span(30, 0x0, 0x20000), span(20, 0x10000, 0x30000)], true, RtState::Initialized);
+        insert_rt_spans(&mut rp, 3, 0x303, vec![span(40, 0x0, 0x20000)], false, RtState::Initialized);
+
+        rp.on_legacy_barriers(&[frame::d3d::ResBarrier::Aliasing { before: 1, after: 0 }]);
+        assert_eq!(rp.by_id[&1].state, RtState::Initialized);
+        assert_eq!(rp.by_id[&2].state, RtState::PendingAliasDiscard, "2nd chunk overlap must mark PendingAliasDiscard");
+        assert_eq!(rp.by_id[&3].state, RtState::Initialized, "disjoint target must stay Initialized");
     }
 
     #[test]
