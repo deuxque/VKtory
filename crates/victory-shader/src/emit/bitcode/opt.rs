@@ -402,7 +402,7 @@ impl Module {
         }
     }
 
-    fn int_bits(&self, ty: Ty) -> Option<u32> {
+    pub(super) fn int_bits(&self, ty: Ty) -> Option<u32> {
         match self.types[ty.0 as usize] {
             TypeDef::Int(bits) => Some(bits),
             _ => None,
@@ -497,7 +497,7 @@ impl Module {
 
     /// The constant `x` of the integer type `ty`, kept sign-extended as
     /// [`Module::i32`] and [`Module::bool`] keep theirs.
-    fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {
+    pub(super) fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {
         self.int_const(ty, signed(bits, x & mask(bits)))
     }
 
@@ -549,7 +549,7 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
-                    _ => None,
+                    _ => self.fold_bin_extra(i, ty, bits, all, op, a, b, ka, kb, changed),
                 }
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
@@ -608,15 +608,20 @@ impl Module {
                 {
                     return Some(x);
                 }
-                None
+                self.fold_cmp_select(i, p, a, b, changed)
             }
-            Op::Select(c, mut t, mut f) => {
+            Op::Select(mut c, mut t, mut f) => {
                 if let Some((_, c)) = self.int_k(c) {
                     return Some(if c != 0 { t } else { f });
                 }
+                let mut inner = false;
+                if let Some(c0) = self.canonicalize_negated_select(c) {
+                    c = c0;
+                    std::mem::swap(&mut t, &mut f);
+                    inner = true;
+                }
                 // Under the same condition an inner select is one of its
                 // operands (two guarded writes of one register in a row).
-                let mut inner = false;
                 while let V::Inst(x) = t
                     && let Op::Select(c2, t2, _) = self.insts[x as usize].op
                     && c2 == c
@@ -632,11 +637,16 @@ impl Module {
                 if t == f {
                     return Some(t);
                 }
-                if self.int_bits(ty) == Some(1)
-                    && self.int_k(t).is_some_and(|k| k.1 == 1)
-                    && self.int_k(f).is_some_and(|k| k.1 == 0)
-                {
-                    return Some(c);
+                if self.int_bits(ty) == Some(1) {
+                    if self.int_k(t).is_some_and(|k| k.1 == 1) && self.int_k(f).is_some_and(|k| k.1 == 0) {
+                        return Some(c);
+                    }
+                    if self.int_k(t).is_some_and(|k| k.1 == 0) && self.int_k(f).is_some_and(|k| k.1 == 1) {
+                        let one = self.bool(true);
+                        self.insts[i as usize].op = Op::Bin(Bin::Xor, c, one);
+                        *changed = true;
+                        return None;
+                    }
                 }
                 if inner {
                     self.insts[i as usize].op = Op::Select(c, t, f);
@@ -663,6 +673,9 @@ impl Module {
                             && self.type_of(z) == ty
                         {
                             return Some(z);
+                        }
+                        if let Some(v) = self.fold_bitcast_extra(i, ty, from, x, changed) {
+                            return Some(v);
                         }
                         let V::Const(c) = x else { return None };
                         let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
@@ -693,11 +706,23 @@ impl Module {
                         {
                             return Some(z);
                         }
+                        if op == Cast::Trunc && to == 16 {
+                            return self.fold_trunc16_pack(i, ty, x, changed);
+                        }
+                        None
+                    }
+                    Cast::FpTrunc => {
+                        if let Some((Cast::FpExt, z)) = through
+                            && self.type_of(z) == ty
+                        {
+                            return Some(z);
+                        }
                         None
                     }
                     _ => None,
                 }
             }
+            Op::Call(..) => self.fold_call_exact(i, ty, changed),
             _ => None,
         }
     }
