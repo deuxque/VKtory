@@ -18,6 +18,9 @@ use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, RootParam, RootType};
 use crate::structure::{Bool, LaneExit, Meets, Structured};
 
+#[path = "resource_wide.rs"]
+mod wide;
+
 /// An instruction: block and index in [`crate::ir::Block::insts`].
 pub type Site = (usize, usize);
 
@@ -226,6 +229,7 @@ pub fn track(
     for (b, block) in p.blocks.iter().enumerate() {
         t.at.set(Some(b));
         for (i, inst) in block.insts.iter().enumerate() {
+            t.at_exec.set(t.access_exec(inst));
             let site = (b, i);
             let fail = |what| ShaderError::Unsupported {
                 offset: inst.machine.offset,
@@ -335,6 +339,7 @@ pub fn track(
     }
     // What follows traces no access of one block.
     t.at.set(None);
+    t.at_exec.set(None);
     // The proof needs the per-lane form. Without it nothing is emitted, and
     // its failure is the one to report, so the reads stay unproven here.
     if t.lanes.is_none() {
@@ -411,8 +416,12 @@ struct Tracer<'a> {
     meets: std::cell::RefCell<Meets>,
     /// Reverse-postorder index per block.
     rpo: Vec<usize>,
+    /// Immediate dominator per block (`resource_wide::compute_idom`).
+    idom: Vec<usize>,
     /// The block of the access being traced ([`Self::live`]).
     at: std::cell::Cell<Option<usize>>,
+    /// Active `EXEC` predicate of the access being traced (`resource_wide`).
+    at_exec: std::cell::Cell<Option<Bool>>,
 }
 
 /// What lanes are known to satisfy: each [`Bool`] where its flag is set,
@@ -466,6 +475,7 @@ impl<'a> Tracer<'a> {
         {
             rpo[b] = n;
         }
+        let idom = wide::compute_idom(p, &rpo);
         let mut t = Tracer {
             p,
             layout,
@@ -479,7 +489,9 @@ impl<'a> Tracer<'a> {
             read_first_lane: Default::default(),
             meets: Default::default(),
             rpo,
+            idom,
             at: Default::default(),
+            at_exec: Default::default(),
         };
         t.origin = t.propagate_copies(n)?;
         Ok(t)
@@ -1129,8 +1141,8 @@ impl<'a> Tracer<'a> {
         {
             words = raw.to_vec();
         }
-        // Only the lanes that reach the access read the descriptor.
-        let mut known = Vec::from_iter(self.lanes.map(|l| (l.reach[at], true)));
+        // Only the active lanes that reach and execute the access read the descriptor.
+        let mut known = self.access_known(inst, at);
         self.classify(&words, &mut Vec::new(), &mut known)
     }
 
@@ -1211,46 +1223,6 @@ impl<'a> Tracer<'a> {
         })
     }
 
-    /// The one edge into the join `block` that lanes satisfying `known`
-    /// can have taken, if the lanes' paths ([`Structured`]) rule out every
-    /// other: the console compiler loads a descriptor (or clears an
-    /// address's high half) inside a branch that skips code when no lane
-    /// is left for it, and uses it after the join, where only lanes that
-    /// ran the branch are left (the title's
-    /// `CS_Alpha_Schedule`: the registers' values from before the branch,
-    /// which the join also sees, are what a wave with no such lane holds).
-    /// None at loop headers and without the lanes' paths.
-    fn only_edge(&self, block: usize, known: &mut Known) -> Option<usize> {
-        let lanes = self.lanes?;
-        let preds = &self.p.blocks[block].preds;
-        if preds.len() < 2 || preds.iter().any(|&q| self.rpo[q] >= self.rpo[block]) {
-            return None;
-        }
-        let mut only = None;
-        for (j, &q) in preds.iter().enumerate() {
-            let n = known.len();
-            known.push((lanes.reach[q], true));
-            if let LaneExit::Branch {
-                when,
-                taken,
-                not_taken,
-            } = lanes.exits[q]
-                && taken != not_taken
-            {
-                known.push((when, taken == block));
-            }
-            let possible = self.meet(lanes, known);
-            known.truncate(n);
-            if possible {
-                if only.is_some() {
-                    return None;
-                }
-                only = Some(j);
-            }
-        }
-        only
-    }
-
     /// Whether lowering can make a handle for `source` in any block: its
     /// heap index comes from root parameters and constants alone (a table
     /// offset the code computes exists only where the load is).
@@ -1274,26 +1246,6 @@ impl<'a> Tracer<'a> {
             }
             _ => false,
         }
-    }
-
-    /// `t` as the lanes that reach the access being traced hold it: through
-    /// joins they can have entered by one edge only ([`Self::only_edge`]).
-    fn live(&self, mut t: Term) -> Term {
-        let (Some(at), Some(lanes)) = (self.at.get(), self.lanes) else {
-            return t;
-        };
-        let mut known = vec![(lanes.reach[at], true)];
-        for _ in 0..MAX_JOINS {
-            let Term::Value(v) = t else { break };
-            let Some((block, i)) = self.phis[v.0 as usize] else {
-                break;
-            };
-            let Some(j) = self.only_edge(block, &mut known) else {
-                break;
-            };
-            t = self.origin(self.p.blocks[block].phis[i].args[j]);
-        }
-        t
     }
 
     /// Words that phis of one block join, traced per predecessor (words
