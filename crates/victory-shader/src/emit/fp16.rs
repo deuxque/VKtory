@@ -3,7 +3,7 @@
 //! strict IEEE (`flags = 0`) and gated behind `VICTORY_NATIVE_FP16=1`.
 
 use crate::ir::{Inst, Reg};
-use crate::gfx10::{Fields, Operand};
+use crate::gfx10::{Fields, Operand, Valu};
 
 use super::bitcode::{Attr, Bin, Cast, V, pred};
 use super::lower::{Lower, Why, f16_nearest_on, host_rdna, inline_f16};
@@ -73,6 +73,103 @@ impl Lower<'_> {
         let f16t = self.s.f16_ty();
         self.s
             .op(self.cur, "tertiary.f16", Attr::ReadNone, f16t, 46, &[a, b, c])
+    }
+
+    /// Bitwise IEEE-754 half NaN test (`(zext(bitcast half -> i16) & 0x7FFF) > 0x7C00`).
+    pub(super) fn is_nan_f16(&mut self, h: V) -> V {
+        let c = self.cur;
+        let bits = self.half_to_i32_low16(h);
+        let mask = self.s.m.i32(0x7FFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let inf = self.s.m.i32(0x7C00);
+        self.s.m.cmp(c, pred::IUGT, abs, inf)
+    }
+
+    /// Propagates cached FP16 half-pair (and f32) metadata across a plain `v_mov_b32`.
+    pub(super) fn propagate_mov_cache(&mut self, inst: &Inst, v: &Valu, guard: Option<V>) {
+        if guard.is_some() || Self::sdwa_dst(inst).is_some() {
+            return;
+        }
+        let src_val = match v.src.first() {
+            Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
+            Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
+            _ => None,
+        };
+        let Some(Operand::Vector { reg, .. }) = v.dst else { return };
+        let Some(new) = inst.write(Reg::V(reg)) else { return };
+        if let Some(pair) = src_val.and_then(|val| self.f16_vals.get(&val).copied()) {
+            self.f16_vals.insert(new, pair);
+        }
+        if let Some(fv) = src_val.and_then(|val| self.floats.get(&val).copied()) {
+            self.floats.insert(new, fv);
+        }
+    }
+
+    /// Propagates cached FP16 half-pair metadata across `v_cndmask_b32` by selecting each cached half.
+    pub(super) fn propagate_cndmask_f16(&mut self, inst: &Inst, v: &Valu, cond: V, guard: Option<V>) {
+        if guard.is_some() || Self::sdwa_dst(inst).is_some() {
+            return;
+        }
+        let src_pair = |idx: usize| -> Option<[Option<V>; 2]> {
+            let r = match v.src.get(idx) {
+                Some(&Operand::Vector { reg, .. }) => Reg::V(reg),
+                Some(&Operand::Scalar { code, .. }) => Reg::S(code),
+                _ => return None,
+            };
+            self.f16_vals.get(&inst.read(r)?).copied()
+        };
+        let (Some(p0), Some(p1)) = (src_pair(0), src_pair(1)) else { return };
+        let Some(Operand::Vector { reg, .. }) = v.dst else { return };
+        let Some(new) = inst.write(Reg::V(reg)) else { return };
+        let c = self.cur;
+        let mut out = [None, None];
+        for k in 0..2 {
+            if let (Some(h0), Some(h1)) = (p0[k], p1[k]) {
+                out[k] = Some(self.s.m.select(c, cond, h1, h0));
+            }
+        }
+        if out[0].is_some() || out[1].is_some() {
+            self.f16_vals.insert(new, out);
+        }
+    }
+
+    /// Stores the f16 result of `v_fma_mixlo_f16` / `v_fma_mixhi_f16` in native `half` and updates
+    /// `f16_vals` while preserving the untouched half.
+    pub(super) fn write_fma_mix_f16(
+        &mut self,
+        inst: &Inst,
+        reg: u8,
+        r: V,
+        hi_dst: bool,
+        guard: Option<V>,
+    ) -> Result<(), Why> {
+        let c = self.cur;
+        let f16t = self.s.f16_ty();
+        let h_val = self.s.m.cast(c, Cast::FpTrunc, r, f16t);
+        let h = self.half_to_i32_low16(h_val);
+        let old_val = inst.read(Reg::V(reg));
+        let old = match old_val {
+            Some(o) => self.i32_of(o)?,
+            None => self.s.m.i32(0),
+        };
+        let (keep, shifted) = if hi_dst {
+            let k16 = self.s.m.i32(16);
+            (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
+        } else {
+            (0xFFFF_0000, h)
+        };
+        let keep = self.s.m.i32(keep);
+        let old = self.s.m.bin(c, Bin::And, old, keep);
+        let x = self.s.m.bin(c, Bin::Or, old, shifted);
+        self.write(inst, Reg::V(reg), x, guard);
+        if guard.is_none()
+            && let Some(new) = inst.write(Reg::V(reg))
+        {
+            let mut pair = old_val.and_then(|o| self.f16_vals.get(&o).copied()).unwrap_or([None, None]);
+            pair[usize::from(hi_dst)] = Some(h_val);
+            self.f16_vals.insert(new, pair);
+        }
+        Ok(())
     }
 
     /// Extracts half `high` of `op` as a native SM 6.2 `half`, reusing
@@ -470,6 +567,42 @@ mod tests {
 
         assert_eq!(sfi0_features(&off.dxil) & 0x4_0000, 0);
         assert_ne!(sfi0_features(&on.dxil) & 0x4_0000, 0);
+        assert_ne!(off.dxil, on.dxil);
+    }
+
+    #[test]
+    fn fp16_chains_survive_mov_cndmask_cmp_and_fma_mix() {
+        // 1) v_cvt_pkrtz_f16_f32 v0, v4, v5          (caches f16_vals[v0])
+        // 2) v_mov_b32 v1, v0                        (propagates f16_vals to v1)
+        // 3) v_cmp_gt_f16 vcc_lo, v1, v0             (native fcmp ogt half)
+        // 4) v_cndmask_b32 v2, v0, v1, vcc_lo        (propagates f16_vals to v2 via half select)
+        // 5) v_fma_mixlo_f16 v3, v2, v1, v0 opsel_hi=7 (reads cached halfs, writes native f16)
+        // 6) v_cmp_neq_f16 vcc_lo, v3, v2            (unordered f16 cmp -> bitwise is_nan_f16)
+        // 7) v_cvt_f32_f16 v3, v3 -> exp mrt0
+        let words: &[u32] = &[
+            0x7E08_02F2,              // v_mov_b32 v4, 1.0
+            0x7E0A_02F3,              // v_mov_b32 v5, 2.0
+            0x5E00_0B04,              // v_cvt_pkrtz_f16_f32 v0, v4, v5
+            0x7E02_0300,              // v_mov_b32 v1, v0
+            0x7D98_0101,              // v_cmp_gt_f16 vcc_lo, v1, v0 (VOPC op 0xcc = 0xc8 + 4)
+            0x0204_0300,              // v_cndmask_b32 v2, v0, v1, vcc_lo
+            0xCC21_0003, 0x1C02_0302, // v_fma_mixlo_f16 v3, v2, v1, v0 op_sel_hi=[1,1,1]
+            0x7D9E_0503,              // v_cmp_o_f16 vcc_lo, v3, v2 (tests is_nan_f16 path)
+            0x7E06_1703,              // v_cvt_f32_f16 v3, v3
+            0xF800_080F, 0x0303_0303, // exp mrt0 v3, v3, v3, v3 done vm
+            0xBF81_0000,              // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let ir = ir::build(&code, false, 6).unwrap();
+        let names: Vec<&str> = ir.blocks.iter().flat_map(|b| &b.insts).map(|i| i.name()).collect();
+        assert!(names.contains(&"v_mov_b32"), "{names:?}");
+        assert!(names.contains(&"v_cmp_gt_f16"), "{names:?}");
+        assert!(names.contains(&"v_cndmask_b32"), "{names:?}");
+        assert!(names.contains(&"v_fma_mixlo_f16"), "{names:?}");
+        assert!(names.contains(&"v_cmp_o_f16"), "{names:?}");
+        let (off, on) = emit_ps(&words, 6);
+        assert_eq!(sfi0_features(&off.dxil) & 0x4_0000, 0, "default NATIVE_FP16=0 unchanged");
+        assert_ne!(sfi0_features(&on.dxil) & 0x4_0000, 0, "native FP16 must set SFI0 0x4_0000");
         assert_ne!(off.dxil, on.dxil);
     }
 }
