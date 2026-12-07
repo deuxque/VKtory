@@ -109,7 +109,7 @@ fn a_garbage_raw_index_clamps_to_the_twin_null_slot() {
     let lowered = lower_picked_raw(first, limit, 0x7FFF_FFFF);
     assert_eq!(lowered.twin_limit, Some(limit), "the twin clamp is the view heap's null slot");
     assert_eq!(first | limit, first + limit, "the twin index is raw_views + the null slot");
-    assert_eq!(first | limit, 3_342_336);
+    assert_eq!(first | limit, 3_604_480);
     assert_ne!(first | limit, 2 * first - 1, "not the last slot below the twins");
 }
 

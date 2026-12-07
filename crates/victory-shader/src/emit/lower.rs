@@ -950,7 +950,7 @@ pub const VKBACK_RAW_VIEWS: u32 = 1 << 21;
 /// Slot `VKBACK_HEAP_SLOTS` is the null slot every typed binding keeps past the title's slots
 /// ([`set_vkback_host`] clamps view indices to it, as vkback's `desc_counts` gives each such
 /// binding one extra slot). The title never writes it: its own view indices are below it.
-pub const VKBACK_HEAP_SLOTS: u32 = 1_245_184;
+pub const VKBACK_HEAP_SLOTS: u32 = 1_507_328;
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_NATIVE_FP16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
