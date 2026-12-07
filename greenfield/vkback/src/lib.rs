@@ -78,6 +78,7 @@ mod coherent;
 mod dualsrc;
 mod valdump;
 mod clampreport; mod tlcap;
+mod heaps;
 use twin::{DepthTwin, PLANE_DEPTH, PLANE_STENCIL, PLANES};
 mod listrec;
 mod sync;
@@ -234,12 +235,6 @@ struct PendingWrite {
     len: u8,
 }
 
-struct Heap {
-    kind: u32,
-    start: u64,
-    count: u32,
-}
-
 #[derive(Debug)] enum DrawCall {
     Draw { vertex_count: u32, instance_count: u32, start_vertex: u32, start_instance: u32 },
     Indexed { index_count: u32, instance_count: u32, start_index: u32, base_vertex: i32, start_instance: u32 },
@@ -322,10 +317,7 @@ pub struct VulkanBackend {
     target_bytes: std::cell::Cell<(Option<std::time::Instant>, u64)>,
     pipelines: HashMap<u64, PipelineInfo>,
     built: HashMap<u64, Pipe>,
-    heaps: HashMap<u64, Heap>,
-    /// The view heaps' (start, end) addresses, for `slot_index` (a lookup per slot read).
-    pub(crate) view_heaps: Vec<(u64, u64)>,
-    pub(crate) primary_view_heap: (u64, u64),
+    heaps: heaps::HeapTable,
     // state
     pub tm: Option<tmem::TitleMemory>,
     tex: Option<TexProvider>,
@@ -704,6 +696,7 @@ impl VulkanBackend {
             let samplers: Vec<vk::Sampler> = vec![];
             let mesh = ash::ext::mesh_shader::Device::new(&d.instance, &d.dev);
             let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone() }, d.pool, d.family);
+            let heap_slots = cfg.heap_slots;
             let mut be = VulkanBackend {
                 status: vec![],
                 list_start: (0, 0, 0, BTreeMap::new()),
@@ -745,9 +738,7 @@ impl VulkanBackend {
                 target_bytes: Default::default(),
                 pipelines: HashMap::new(),
                 built: HashMap::new(),
-                heaps: HashMap::new(),
-                view_heaps: Vec::new(),
-                primary_view_heap: (0, 0),
+                heaps: heaps::HeapTable::new(layout::PRIMARY_HEAP_SLOTS, heap_slots),
                 tm,
                 tex: None,
                 placed_ids: HashMap::new(),
@@ -3238,13 +3229,15 @@ impl Backend for VulkanBackend {
                     // A live heap whose range the new one overlaps (rule 32: two live heaps never
                     // share memory; a released one is gone from `heaps`, `destroy_object`).
                     let bytes = |k: u32, n: u32| u64::from(n) * if k == 0 { 32 } else { 16 };
-                    let end = s + bytes(*kind, *count);
-                    if let Some(o) = self.heaps.values().find(|h| h.start < end && s < h.start + bytes(h.kind, h.count)) {
-                        let ex = format!("new kind {kind} {s:#x}+{:#x}, live kind {} {:#x}+{:#x}", end - s, o.kind, o.start, bytes(o.kind, o.count));
+                    if let Some(o) = self.heaps.overlapping(*kind, s, *count) {
+                        let ex = format!("new kind {kind} {s:#x}+{:#x}, live kind {} {:#x}+{:#x}", bytes(*kind, *count), o.kind, o.start, bytes(o.kind, o.count));
                         self.note("shader-visible descriptor heap made over a live one", || ex);
                     }
-                    self.heaps.insert(obj.id, Heap { kind: *kind, start: s, count: *count });
-                    self.rebuild_view_heaps();
+                    if let Err(e) = self.heaps.insert(obj.id, *kind, s, *count) {
+                        self.fail("secondary shader-visible descriptor heap exceeds HEAP_SLOTS (not mapped)", || format!("id {:#x} start {s:#x} count {} (primary {}, total {})", obj.id, e.count, e.primary_slots, e.total_slots));
+                    } else {
+                        self.sync_primary_view_heap();
+                    }
                 }
             }
             Kind::Signature { args, .. } => {
@@ -3308,8 +3301,8 @@ impl Backend for VulkanBackend {
         // (`slot_index`, the sampler lookup in slotwrite.rs). As victory-gpu's descriptor.rs
         // `Heap::drop`, which takes the heap out of SHADER_HEAPS (and fork 53126284e /
         // 47747d623, a released heap's state serving the next heap at its address). Counted.
-        if let Some(h) = self.heaps.remove(&id) {
-            self.rebuild_view_heaps();
+        if let Some(h) = self.heaps.remove(id) {
+            self.sync_primary_view_heap();
             self.note("shader-visible descriptor heap released (its slots resolve no more)", || format!("kind {} start {:#x} count {}", h.kind, h.start, h.count));
         }
         // An image goes with its views (a new image may get the same handle), once the GPU is past
@@ -3394,7 +3387,7 @@ impl Backend for VulkanBackend {
     fn set_heaps(&mut self, h: &[Id]) {
         self.rec.bound_heaps.clear();
         self.rec.bound_heaps.extend_from_slice(h);
-        self.rec.cbv_heap_start = h.iter().filter_map(|i| self.heaps.get(i)).find(|x| x.kind == 0).map_or(0, |x| x.start);
+        self.rec.cbv_heap_start = self.heaps.cbv_heap_start(h);
     }
     fn set_pipeline(&mut self, p: Id) {
         self.rec.cur_pipeline = p;

@@ -34,9 +34,14 @@ pub fn desc_counts(heap_slots: u32) -> [u32; 7] {
     [typed, typed, typed, typed, twin, twin, typed]
 }
 
-/// The heap's view slots: the title's 1,245,184 (both console versions). The run and the tools (vk-xlcost,
-/// vk-mutprobe) all take it from here.
-pub const HEAP_SLOTS: u32 = 1_245_184;
+/// The primary view heap's slots: the title's 1,245,184 (both console versions).
+pub const PRIMARY_HEAP_SLOTS: u32 = 1_245_184;
+/// Extra slots reserved above the primary heap for secondary shader-visible CBV/SRV/UAV heaps
+/// (such as Series S's FSR4 upscaler heap) so they never alias slot `0..` of the primary heap.
+pub const SECONDARY_HEAP_SLOTS: u32 = 262_144;
+/// Total view slots in set 0's descriptor array (primary + secondary slice). The run and the tools
+/// (vk-xlcost, vk-mutprobe) all take it from here.
+pub const HEAP_SLOTS: u32 = PRIMARY_HEAP_SLOTS + SECONDARY_HEAP_SLOTS;
 const _: () = assert!(HEAP_SLOTS > 0 && HEAP_SLOTS < crate::RAW_TWIN, "the typed slots of bindings 4/5 and their null slot must stay below the raw twins");
 
 /// Makes the layout for a heap of `heap_slots` view slots.

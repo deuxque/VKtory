@@ -81,26 +81,19 @@ impl Exit {
 }
 
 impl VulkanBackend {
-    pub(crate) fn rebuild_view_heaps(&mut self) {
-        self.view_heaps = self.heaps.values().filter(|h| h.kind == 0).map(|h| (h.start, h.start + u64::from(h.count) * 32)).collect();
-        self.view_heaps.sort_unstable_by_key(|&(s, e)| std::cmp::Reverse(e - s));
-        self.primary_view_heap = self.view_heaps.first().copied().unwrap_or((0, 0));
-        let (s, e) = self.primary_view_heap;
+    pub(crate) fn sync_primary_view_heap(&mut self) {
+        let (s, e) = self.heaps.primary_view_range();
         self.view_addr.set_primary(s, e);
     }
 
     #[inline]
     pub(crate) fn primary_view_heap(&self) -> (u64, u64) {
-        self.primary_view_heap
+        self.heaps.primary_view_range()
     }
 
     #[inline]
     pub(crate) fn slot_index(&self, addr: u64) -> Option<u32> {
-        let (s, e) = self.primary_view_heap;
-        if addr >= s && addr < e {
-            return Some(((addr - s) >> 5) as u32);
-        }
-        self.view_heaps.get(1..)?.iter().find(|&&(s, e)| addr >= s && addr < e).map(|&(s, _)| ((addr - s) >> 5) as u32)
+        self.heaps.slot_index(addr)
     }
 
     /// A slot read whose words are unchanged (live's cache hit): only precise sync's read set.
@@ -195,11 +188,10 @@ impl VulkanBackend {
             None => view,
         };
         if let ViewRef::Sampler(w) = view {
-            let Some(h) = self.heaps.values().find(|h| h.kind == 1 && addr >= h.start && addr < h.start + u64::from(h.count) * 16) else {
+            let Some(idx) = self.heaps.sampler_slot(addr) else {
                 self.fail("sampler slot outside the sampler heap", || format!("{addr:#x}"));
                 return Exit::Uncached;
             };
-            let idx = ((addr - h.start) / 16) as u32;
             if idx >= 2048 {
                 self.fail("sampler slot past the 2048 of the backend's sampler heap (not written)", || format!("{addr:#x} slot {idx}"));
                 return Exit::Uncached;
