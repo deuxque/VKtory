@@ -1322,8 +1322,8 @@ impl VulkanBackend {
     /// Returns the command buffer to record the op into (precise mode may start a new epoch).
     fn pre_op(&mut self, cb: vk::CommandBuffer, class: &'static str) -> vk::CommandBuffer {
         // An indirect op leaves the pass to the draw or dispatch it issues when its clamp runs
-        // out of line (precise: the epoch's prologue).
-        let keeps = class == "op: draw" || (self.precise && class == INDIRECT_CLASS);
+        // out of line (precise batch mode: the epoch's prologue; per-op mode clamps inline).
+        let keeps = class == "op: draw" || (sync::use_clamp_prologue(self.precise, self.batch) && class == INDIRECT_CLASS);
         if self.pass_open.is_some() && (!keeps || !self.same_pass()) {
             self.end_pass(cb);
         }
@@ -3557,7 +3557,7 @@ impl Backend for VulkanBackend {
         if self.marks_on && self.prof_indirect.len() < MK_CAP as usize {
             self.prof_indirect.push((self.rec.cur_pipeline, off, code));
         }
-        if self.precise {
+        if sync::use_clamp_prologue(self.precise, self.batch) {
             let pro = self.clamp_prologue(cb);
             unsafe {
                 self.vk.cmd_push_constants(pro, self.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, &pc);
@@ -3581,13 +3581,12 @@ impl Backend for VulkanBackend {
             self.sync_op(|| "clamp".to_string());
             if let Some(sc) = &self.scratch {
                 let w: Vec<u32> = (0..5).map(|i| unsafe { std::ptr::read_volatile((sc.ptr.add(off as usize) as *const u32).add(i)) }).collect();
-                // Per-op mode (the live trace frame): the record in title memory now, every op before
-                // it having run (the clamp itself runs in the epoch's prologue, later).
+                // Per-op mode (the live trace frame): the clamp ran synchronously in `sync_op`
+                // above, so `w` holds the GPU-clamped scratch record alongside title CPU memory `r`.
                 let mut raw = [0u8; 20];
                 let ok = crate::live::peek_small(base + args_offset, &mut raw);
                 let r: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-                let _ = &w;
-                eprintln!("[indirect-src] {kind:?} {} {:x?} pipeline {:#x} at {base:#x}+{args_offset:#x} buffer {args:#x}", if ok { "read" } else { "unreadable" }, r, self.rec.cur_pipeline);
+                eprintln!("[indirect-src] {kind:?} {} sc={w:x?} cpu={r:x?} pipeline {:#x} at {base:#x}+{args_offset:#x} buffer {args:#x}", if ok { "read" } else { "unreadable" }, self.rec.cur_pipeline);
             }
             if self.cb.is_none() {
                 return;
