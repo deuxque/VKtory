@@ -362,26 +362,26 @@ pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
 pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
     let len = data.len();
     let left = len % 64;
-    let mut tail = Vec::with_capacity(128);
-    if left < 56 {
-        tail.extend(((len as u32) << 3).to_le_bytes());
-        tail.extend(&data[len - left..]);
-        tail.push(0x80);
-        tail.resize(60, 0);
+    let mut tail = [0u8; 128];
+    let tail_len = if left < 56 {
+        tail[..4].copy_from_slice(&((len as u32) << 3).to_le_bytes());
+        tail[4..4 + left].copy_from_slice(&data[len - left..]);
+        tail[4 + left] = 0x80;
+        tail[60..64].copy_from_slice(&(((len as u32) << 1) | 1).to_le_bytes());
+        64
     } else {
-        tail.extend(&data[len - left..]);
-        tail.push(0x80);
-        tail.resize(64, 0);
-        tail.extend(((len as u32) << 3).to_le_bytes());
-        tail.resize(124, 0);
-    }
-    tail.extend(((len as u32) << 1 | 1).to_le_bytes());
+        tail[..left].copy_from_slice(&data[len - left..]);
+        tail[left] = 0x80;
+        tail[64..68].copy_from_slice(&((len as u32) << 3).to_le_bytes());
+        tail[124..128].copy_from_slice(&(((len as u32) << 1) | 1).to_le_bytes());
+        128
+    };
     let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
     for block in data[..len - left]
         .as_chunks::<64>()
         .0
         .iter()
-        .chain(tail.as_chunks::<64>().0)
+        .chain(tail[..tail_len].as_chunks::<64>().0)
     {
         md5_block(&mut state, block);
     }
@@ -392,8 +392,12 @@ pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
     out
 }
 
+#[inline]
 fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
-    const S: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+    const S0: [u32; 4] = [7, 12, 17, 22];
+    const S1: [u32; 4] = [5, 9, 14, 20];
+    const S2: [u32; 4] = [4, 11, 16, 23];
+    const S3: [u32; 4] = [6, 10, 15, 21];
     const K: [u32; 64] = [
         0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee,
         0xf57c_0faf, 0x4787_c62a, 0xa830_4613, 0xfd46_9501,
@@ -412,32 +416,54 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
         0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1,
         0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb, 0xeb86_d391,
     ];
-    let x: [u32; 16] = std::array::from_fn(|i| {
-        u32::from_le_bytes([
-            block[4 * i],
-            block[4 * i + 1],
-            block[4 * i + 2],
-            block[4 * i + 3],
-        ])
-    });
+    let mut x = [0u32; 16];
+    for (dst, chunk) in x.iter_mut().zip(block.as_chunks::<4>().0) {
+        *dst = u32::from_le_bytes(*chunk);
+    }
     let [mut a, mut b, mut c, mut d] = *state;
-    for (i, &k) in K.iter().enumerate() {
-        let (f, g) = match i / 16 {
-            0 => ((b & c) | (!b & d), i),
-            1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-            2 => (b ^ c ^ d, (3 * i + 5) % 16),
-            _ => (c ^ (b | !d), (7 * i) % 16),
-        };
-        let rotated = a
+    for i in 0..16 {
+        let f = (b & c) | (!b & d);
+        let r = a
             .wrapping_add(f)
-            .wrapping_add(k)
+            .wrapping_add(K[i])
+            .wrapping_add(x[i])
+            .rotate_left(S0[i & 3]);
+        (a, b, c, d) = (d, b.wrapping_add(r), b, c);
+    }
+    for i in 16..32 {
+        let f = (d & b) | (!d & c);
+        let g = (5 * i + 1) & 15;
+        let r = a
+            .wrapping_add(f)
+            .wrapping_add(K[i])
             .wrapping_add(x[g])
-            .rotate_left(S[(i / 16) * 4 + i % 4]);
-        (a, b, c, d) = (d, b.wrapping_add(rotated), b, c);
+            .rotate_left(S1[i & 3]);
+        (a, b, c, d) = (d, b.wrapping_add(r), b, c);
     }
-    for (s, v) in state.iter_mut().zip([a, b, c, d]) {
-        *s = s.wrapping_add(v);
+    for i in 32..48 {
+        let f = b ^ c ^ d;
+        let g = (3 * i + 5) & 15;
+        let r = a
+            .wrapping_add(f)
+            .wrapping_add(K[i])
+            .wrapping_add(x[g])
+            .rotate_left(S2[i & 3]);
+        (a, b, c, d) = (d, b.wrapping_add(r), b, c);
     }
+    for i in 48..64 {
+        let f = c ^ (b | !d);
+        let g = (7 * i) & 15;
+        let r = a
+            .wrapping_add(f)
+            .wrapping_add(K[i])
+            .wrapping_add(x[g])
+            .rotate_left(S3[i & 3]);
+        (a, b, c, d) = (d, b.wrapping_add(r), b, c);
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
 }
 
 #[cfg(test)]

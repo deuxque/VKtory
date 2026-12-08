@@ -33,11 +33,10 @@
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
-use std::collections::HashMap;
-
+use super::gvn::{BufReadSet, Facts, InstSet, Lookup, UsageCall};
 use super::{
-    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
-    successors,
+    Attr, Bin, Cast, Const, Func, FxHashMap, MdDef, Module, Op, Term, Ty, TypeDef, V,
+    for_each_operand, pred, successors,
 };
 
 /// Dead-code elimination.
@@ -96,20 +95,6 @@ pub(crate) struct Usage {
     pub low_precision: bool,
 }
 
-/// What makes two instructions without an effect the same value.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Key {
-    BufferRead(usize, u32, Vec<V>),
-    Bin(u8, V, V),
-    Cast(u8, Ty, V),
-    Cmp(u8, V, V),
-    Select(V, V, V),
-    Extract(V, u32),
-    Call(u32, Vec<V>),
-    Gep(Ty, V, Vec<V>),
-    Load(V),
-}
-
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
 struct Tree {
@@ -135,21 +120,6 @@ fn opposite(p: u8) -> u8 {
         pred::SGE => pred::SLT,
         _ => pred::SGE,
     }
-}
-
-/// What holds in the block being walked: values that are a known bit there,
-/// and comparisons (by their operands) with a known outcome.
-#[derive(Default)]
-struct Facts {
-    bits: HashMap<V, bool>,
-    compares: HashMap<(u8, V, V), bool>,
-}
-
-/// The facts a block added, to forget when its part of the tree is done.
-#[derive(Default)]
-struct Learned {
-    bits: Vec<V>,
-    compares: Vec<(u8, V, V)>,
 }
 
 fn mask(bits: u32) -> u64 {
@@ -361,13 +331,13 @@ impl Module {
 
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what
     /// follows from it for the values `v` was made of.
-    fn learn(&self, v: V, holds: bool, facts: &mut Facts, learned: &mut Learned, depth: u32) {
+    fn learn(&self, v: V, holds: bool, facts: &mut Facts, depth: u32) {
         let V::Inst(i) = v else { return };
-        if facts.bits.contains_key(&v) {
+        if facts.bits[i as usize] != 0 {
             return;
         }
-        facts.bits.insert(v, holds);
-        learned.bits.push(v);
+        facts.bits[i as usize] = if holds { 2 } else { 1 };
+        facts.bits_undo.push(i);
         if depth == 0 {
             return;
         }
@@ -375,12 +345,12 @@ impl Module {
             // Both terms of an `and` that holds hold; neither of an `or`
             // that does not.
             Op::Bin(Bin::And, a, b) if holds => {
-                self.learn(a, true, facts, learned, depth - 1);
-                self.learn(b, true, facts, learned, depth - 1);
+                self.learn(a, true, facts, depth - 1);
+                self.learn(b, true, facts, depth - 1);
             }
             Op::Bin(Bin::Or, a, b) if !holds => {
-                self.learn(a, false, facts, learned, depth - 1);
-                self.learn(b, false, facts, learned, depth - 1);
+                self.learn(a, false, facts, depth - 1);
+                self.learn(b, false, facts, depth - 1);
             }
             Op::Bin(Bin::Xor, a, b) => {
                 let (x, k) = match (self.int_k(a), self.int_k(b)) {
@@ -388,14 +358,14 @@ impl Module {
                     (Some((1, k)), None) => (b, k),
                     _ => return,
                 };
-                self.learn(x, holds != (k != 0), facts, learned, depth - 1);
+                self.learn(x, holds != (k != 0), facts, depth - 1);
             }
             // The opposite comparison of the same operands.
             Op::Cmp(p, a, b) => {
                 let key = (opposite(p), a, b);
                 if let std::collections::hash_map::Entry::Vacant(e) = facts.compares.entry(key) {
                     e.insert(!holds);
-                    learned.compares.push(key);
+                    facts.compares_undo.push(key);
                 }
             }
             _ => {}
@@ -756,33 +726,6 @@ impl Module {
         }
     }
 
-    fn key(&self, i: u32) -> Option<Key> {
-        let inst = &self.insts[i as usize];
-        Some(match &inst.op {
-            Op::Bin(op, a, b) => {
-                // Integer sums, products and bit operations whichever way
-                // round; float ones as written (which NaN an operation of
-                // two NaNs gives is the hardware's choice by operand).
-                let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
-                    && self.int_bits(inst.ty).is_some();
-                let (a, b) = if commutes && b < a {
-                    (*b, *a)
-                } else {
-                    (*a, *b)
-                };
-                Key::Bin(*op as u8, a, b)
-            }
-            Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
-            Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
-            Op::Select(c, t, f) => Key::Select(*c, *t, *f),
-            Op::Extract(a, n) => Key::Extract(*a, *n),
-            Op::Call(f, args) => Key::Call(*f, args.clone()),
-            Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
-            Op::Load(p) => Key::Load(*p),
-            _ => return None,
-        })
-    }
-
     /// Whether instruction `i` can modify or synchronize global buffer memory
     /// (potentially aliasing a `RawBuffer` SRV): buffer UAV stores/atomics and
     /// UAV barriers (`dx.op.barrier` bits 1/2). Local/LDS stores, outputs,
@@ -853,31 +796,35 @@ impl Module {
         entry
     }
 
-    fn raw_srv_key(&self, i: u32, region: usize) -> Option<Key> {
-        let Op::Call(f, args) = &self.insts[i as usize].op else {
-            return None;
+    fn is_raw_srv_load(&self, i: u32, raw_buf_load: &[bool], annotate_id: Option<u32>) -> bool {
+        let Some(target) = annotate_id else {
+            return false;
         };
-        if !self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.") {
-            return None;
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        if !raw_buf_load[*f as usize] {
+            return false;
         }
-        let V::Inst(handle) = *args.get(1)? else {
-            return None;
+        let Some(&V::Inst(handle)) = args.get(1) else {
+            return false;
         };
         let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
-            return None;
+            return false;
         };
-        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
-            return None;
+        if *annotate != target {
+            return false;
         }
-        let V::Const(props) = *a.get(2)? else {
-            return None;
+        let Some(&V::Const(props)) = a.get(2) else {
+            return false;
         };
         let Const::Aggregate(words) = &self.consts[props as usize].1 else {
-            return None;
+            return false;
         };
         // RawBuffer SRV (kind 11), no UAV/coherent/ROV flags.
-        (self.int_k(V::Const(*words.first()?)) == Some((32, 11)))
-            .then(|| Key::BufferRead(region, *f, args.clone()))
+        words
+            .first()
+            .is_some_and(|&w| self.int_k(V::Const(w)) == Some((32, 11)))
     }
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`DOM_LOADS`]: one walk
@@ -889,6 +836,19 @@ impl Module {
         let effects = self.effects();
         let tree = self.dominator_tree();
         let regions = (passes & DOM_LOADS != 0).then(|| self.srv_memory_regions(&tree, &effects));
+        let (raw_buf_load, annotate_id) = if regions.is_some() {
+            let mut rbl = Vec::with_capacity(self.funcs.len());
+            let mut ann = None;
+            for (idx, f) in self.funcs.iter().enumerate() {
+                rbl.push(f.name.starts_with("dx.op.rawBufferLoad."));
+                if f.name == "dx.op.annotateHandle" {
+                    ann = Some(idx as u32);
+                }
+            }
+            (rbl, ann)
+        } else {
+            (Vec::new(), None)
+        };
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -929,53 +889,66 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known = InstSet::default();
+        let mut known_undo: Vec<(u64, u32)> = Vec::new();
+        let mut known_buf = BufReadSet::default();
+        let mut known_buf_undo: Vec<(u64, u32)> = Vec::new();
         // The reads of the block being walked since its last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
-        let mut facts = Facts::default();
+        let mut read = InstSet::default();
+        let mut facts = Facts::new(self.insts.len());
+        let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(Vec<Key>, Learned),
+            Leave(usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(keys, learned) => {
-                    for k in keys {
-                        known.remove(&k);
+                Step::Leave(known_mark, buf_mark, bits_mark, cmp_mark) => {
+                    for (hash, idx) in known_undo.drain(known_mark..) {
+                        known.remove(hash, idx);
                     }
-                    for v in learned.bits {
-                        facts.bits.remove(&v);
+                    for (hash, idx) in known_buf_undo.drain(buf_mark..) {
+                        known_buf.remove(hash, idx);
                     }
-                    for k in learned.compares {
+                    for idx in facts.bits_undo.drain(bits_mark..) {
+                        facts.bits[idx as usize] = 0;
+                    }
+                    for k in facts.compares_undo.drain(cmp_mark..) {
                         facts.compares.remove(&k);
                     }
                     continue;
                 }
             };
-            let mut added = Vec::new();
+            let known_mark = known_undo.len();
+            let buf_mark = known_buf_undo.len();
+            let bits_mark = facts.bits_undo.len();
+            let cmp_mark = facts.compares_undo.len();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
-            let mut learned = Learned::default();
             if passes & FACTS != 0
                 && let [p] = tree.preds[b][..]
                 && let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
                 && t != f
             {
-                self.learn(resolve(&repl, c), b == t, &mut facts, &mut learned, 8);
+                self.learn(resolve(&repl, c), b == t, &mut facts, 8);
             }
-            let known_bit = |facts: &Facts, v: V| match facts.bits.get(&v) {
-                Some(true) => yes,
-                Some(false) => no,
-                None => v,
+            let has_bits = !facts.bits_undo.is_empty();
+            let known_bit = |facts_bits: &[u8], v: V| match v {
+                V::Inst(idx) => match facts_bits[idx as usize] {
+                    2 => yes,
+                    1 => no,
+                    _ => v,
+                },
+                _ => v,
             };
             let mut region = regions.as_ref().map_or(0, |r| r[b]);
             read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                joins.clear();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -984,11 +957,11 @@ impl Module {
                     let Op::Phi(incoming) = &self.insts[p as usize].op else {
                         continue;
                     };
-                    let mut key: Vec<(usize, V)> = incoming
-                        .iter()
-                        .map(|&(v, from)| (from, resolve(&repl, v)))
-                        .collect();
-                    key.sort();
+                    let mut key: Vec<(usize, V)> = Vec::with_capacity(incoming.len() + 1);
+                    for &(v, from) in incoming {
+                        key.push((from, resolve(&repl, v)));
+                    }
+                    key.sort_unstable();
                     // The type too: an undefined value of one type is not
                     // that of another.
                     key.push((ty.0 as usize, V::Global(u32::MAX)));
@@ -1008,11 +981,15 @@ impl Module {
             for i in body {
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
-                    let bit = known_bit(&facts, v);
+                    if !has_bits {
+                        return v;
+                    }
+                    let bit = known_bit(&facts.bits, v);
                     changed |= bit != v;
                     bit
                 });
-                if let Op::Cmp(p, x, y) = self.insts[i as usize].op
+                if !facts.compares.is_empty()
+                    && let Op::Cmp(p, x, y) = self.insts[i as usize].op
                     && let Some(&holds) = facts.compares.get(&(p, x, y))
                 {
                     repl[i as usize] = Some(if holds { yes } else { no });
@@ -1027,34 +1004,39 @@ impl Module {
                     continue;
                 }
                 let class = self.class(&effects, i);
-                let across = if passes & REUSE != 0 && class == Effect::Pure {
-                    self.key(i)
-                } else if regions.is_some() && class == Effect::Reads {
-                    self.raw_srv_key(i, region)
-                } else {
-                    None
-                };
-                if let Some(key) = across {
-                    if let Some(&first) = known.get(&key) {
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
+                if passes & REUSE != 0 && class == Effect::Pure {
+                    match known.get_or_insert(&self.insts, &self.types, i) {
+                        Lookup::Hit(first) => {
+                            repl[i as usize] = Some(first);
+                            changed = true;
+                            continue;
+                        }
+                        Lookup::Inserted(hash) => known_undo.push((hash, i)),
+                        Lookup::Unkeyable => {}
                     }
-                    known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
+                } else if regions.is_some()
+                    && class == Effect::Reads
+                    && self.is_raw_srv_load(i, &raw_buf_load, annotate_id)
+                {
+                    match known_buf.get_or_insert(&self.insts, i, region) {
+                        Lookup::Hit(first) => {
+                            repl[i as usize] = Some(first);
+                            changed = true;
+                            continue;
+                        }
+                        Lookup::Inserted(hash) => known_buf_undo.push((hash, i)),
+                        Lookup::Unkeyable => {}
+                    }
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
                 if passes & LOADS != 0
                     && matches!(class, Effect::Reads | Effect::Lanes)
-                    && let Some(key) = self.key(i)
+                    && let Lookup::Hit(first) = read.get_or_insert(&self.insts, &self.types, i)
                 {
-                    if let Some(&first) = read.get(&key) {
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
-                    }
-                    read.insert(key, V::Inst(i));
+                    repl[i as usize] = Some(first);
+                    changed = true;
+                    continue;
                 }
                 if class == Effect::Writes {
                     if self.is_global_buffer_write(&effects, i) {
@@ -1066,10 +1048,11 @@ impl Module {
             }
             self.blocks[b].body = kept;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
-                let c = known_bit(&facts, resolve(&repl, c));
+                let c = resolve(&repl, c);
+                let c = if has_bits { known_bit(&facts.bits, c) } else { c };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(added, learned));
+            steps.push(Step::Leave(known_mark, buf_mark, bits_mark, cmp_mark));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -1202,7 +1185,7 @@ impl Module {
     fn narrow_raw_loads(&mut self, live: &[bool]) {
         // Per load: the highest component read, or `None` once something
         // else reads it.
-        let mut most: HashMap<u32, Option<u32>> = HashMap::new();
+        let mut most: FxHashMap<u32, Option<u32>> = FxHashMap::default();
         let loads: Vec<u32> = (0..self.insts.len() as u32)
             .filter(|&i| {
                 live[i as usize]
@@ -1266,14 +1249,38 @@ impl Module {
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
         let low16 = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
+        let mut call_kind = Vec::with_capacity(self.funcs.len());
+        let mut annotate_id = None;
+        for (idx, f) in self.funcs.iter().enumerate() {
+            let full = f.name.as_str();
+            if full == "dx.op.annotateHandle" {
+                annotate_id = Some(idx as u32);
+            }
+            let name = full.strip_prefix("dx.op.").unwrap_or(full);
+            let kind = if name.starts_with("wave") || name.starts_with("quad") {
+                UsageCall::Wave
+            } else if name == "createHandleFromHeap" {
+                UsageCall::Heap
+            } else if name == "annotateHandle" {
+                UsageCall::Annotate
+            } else if name.starts_with("atomic") && name.ends_with(".i64") {
+                UsageCall::Atomic64
+            } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
+                UsageCall::TypedLoad
+            } else {
+                UsageCall::Other
+            };
+            call_kind.push(kind);
+        }
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
+            let target = annotate_id?;
             let V::Inst(a) = h else { return None };
             let Op::Call(f, args) = &self.insts[a as usize].op else {
                 return None;
             };
-            if self.funcs[*f as usize].name != "dx.op.annotateHandle" {
+            if *f != target {
                 return None;
             }
             let V::Const(props) = *args.get(2)? else {
@@ -1303,23 +1310,22 @@ impl Module {
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
-                let name = self.funcs[*f as usize].name.as_str();
-                let name = name.strip_prefix("dx.op.").unwrap_or(name);
-                if name.starts_with("wave") || name.starts_with("quad") {
-                    u.wave_ops = true;
-                } else if name == "createHandleFromHeap" {
-                    match args.get(2).and_then(|&s| self.int_k(s)) {
+                match call_kind[*f as usize] {
+                    UsageCall::Wave => u.wave_ops = true,
+                    UsageCall::Heap => match args.get(2).and_then(|&s| self.int_k(s)) {
                         Some((_, 0)) => u.heap_views = true,
                         _ => u.heap_samplers = true,
+                    },
+                    UsageCall::Annotate => {
+                        u.rovs |= annotation(V::Inst(i)).is_some_and(|(kind, _)| kind & 0x2000 != 0);
                     }
-                } else if name == "annotateHandle" {
-                    u.rovs |= annotation(V::Inst(i)).is_some_and(|(kind, _)| kind & 0x2000 != 0);
-                } else if name.starts_with("atomic") && name.ends_with(".i64") {
-                    u.atomic64 = true;
-                } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
-                    u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
-                        |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,
-                    );
+                    UsageCall::Atomic64 => u.atomic64 = true,
+                    UsageCall::TypedLoad => {
+                        u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
+                            |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,
+                        );
+                    }
+                    UsageCall::Other => {}
                 }
             }
         }

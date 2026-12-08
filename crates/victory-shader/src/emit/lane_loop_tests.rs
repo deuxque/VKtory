@@ -137,8 +137,8 @@ fn emit_takes_the_loop_with_the_skip_and_reports_nothing_kept() {
     let io = io::raise(&p, &native).unwrap();
     let out = super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
     assert_eq!(out.kept_per_lane, None);
-    let plain = super::widen(&c, &native, &p, &[skip], false, false).expect("plain form").0;
-    let wider = super::widen(&c, &native, &p, &[skip], false, true).expect("wider form").0;
+    let plain = super::widen(&c, &native, &p, &[skip], false, false, None).expect("plain form").0;
+    let wider = super::widen(&c, &native, &p, &[skip], false, true, None).expect("wider form").0;
     assert_eq!(out.dxil, wider.dxil, "emit gives the wider form");
     assert_ne!(out.dxil, plain.dxil, "the loops make a difference");
 }
