@@ -5,6 +5,14 @@
 use crate::{VulkanBackend, STAGE_SIZE};
 use ash::vk;
 
+/// Whether `execute_indirect` records `clamp.comp` into an out-of-line epoch clamp prologue.
+/// Per-op debug mode (`!batch`) submits only `self.cb` in `sync_op`, so it must clamp inline
+/// inside `cb` instead of deferring into `self.clamp_pro` (submitted only at `end_list`).
+#[inline]
+pub(crate) fn use_clamp_prologue(precise: bool, batch: bool) -> bool {
+    precise && batch
+}
+
 /// Pure state for an epoch's clamp-prologue splitting and epoch-prologue insertion.
 /// Shared between `VulkanBackend` and unit tests so submission-order invariants are tested
 /// directly against production sequencing logic.
@@ -679,5 +687,13 @@ mod tests {
             RecCb::ClampPro(vec!["LeadBarrier", "Clamp_1", "ClampBarrier"]),
             RecCb::Body(vec!["Indirect_1"]),
         ]);
+    }
+
+    #[test]
+    fn per_op_debug_mode_disables_out_of_line_clamp_prologue() {
+        assert!(use_clamp_prologue(true, true));
+        assert!(!use_clamp_prologue(true, false));
+        assert!(!use_clamp_prologue(false, true));
+        assert!(!use_clamp_prologue(false, false));
     }
 }
