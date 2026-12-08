@@ -85,6 +85,7 @@ pub struct Rendering {
 #[derive(Clone)]
 pub enum Op {
     Barrier(vk::PipelineStageFlags, vk::PipelineStageFlags, vk::DependencyFlags, Vec<vk::MemoryBarrier<'static>>, Vec<vk::BufferMemoryBarrier<'static>>, Vec<vk::ImageMemoryBarrier<'static>>),
+    MemBarrier2(vk::DependencyFlags, vk::MemoryBarrier2<'static>),
     Barrier2(vk::DependencyFlags, Vec<vk::MemoryBarrier2<'static>>, Vec<vk::BufferMemoryBarrier2<'static>>, Vec<vk::ImageMemoryBarrier2<'static>>),
     CopyBuffer(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>),
     CopyBufferToImage(vk::Buffer, vk::Image, vk::ImageLayout, Vec<vk::BufferImageCopy>),
@@ -158,11 +159,52 @@ macro_rules! own_all {
     };
 }
 
+#[derive(Default)]
+struct StoreInner {
+    /// Two most recently touched tapes (MRU at index 0): avoids `HashMap` thrashing on `cb <-> pro` alternation.
+    active: [Option<(u64, TapeData)>; 2],
+    tapes: HashMap<u64, TapeData>,
+}
+
+impl StoreInner {
+    #[inline]
+    fn flush_active(&mut self) {
+        for slot in &mut self.active {
+            if let Some((id, data)) = slot.take() {
+                self.tapes.insert(id, data);
+            }
+        }
+    }
+
+    #[inline]
+    fn push_active(&mut self, id: u64, data: TapeData) {
+        if let Some(prev) = self.active[0].replace((id, data))
+            && let Some((ev_id, ev_data)) = self.active[1].replace(prev)
+        {
+            self.tapes.insert(ev_id, ev_data);
+        }
+    }
+
+    #[inline]
+    fn active_mut(&mut self, id: u64) -> Option<&mut TapeData> {
+        if self.active[0].as_ref().is_some_and(|(aid, _)| *aid == id) {
+            return self.active[0].as_mut().map(|(_, d)| d);
+        }
+        if self.active[1].as_ref().is_some_and(|(aid, _)| *aid == id) {
+            self.active.swap(0, 1);
+            return self.active[0].as_mut().map(|(_, d)| d);
+        }
+        let data = self.tapes.remove(&id)?;
+        self.push_active(id, data);
+        self.active[0].as_mut().map(|(_, d)| d)
+    }
+}
+
 /// The tapes of the command buffers not handed over yet (no Vulkan: unit-testable).
 #[derive(Default)]
 pub struct Store {
     next: Cell<u64>,
-    tapes: RefCell<HashMap<u64, TapeData>>,
+    inner: RefCell<StoreInner>,
     /// Since the last report: command buffers taped, commands, commands for a tape that was gone
     /// (dropped: a bug, counted).
     pub stats: Cell<[u64; 3]>,
@@ -179,14 +221,16 @@ impl Store {
     pub fn open(&self) -> vk::CommandBuffer {
         let id = self.next.get() + 1;
         self.next.set(id);
-        self.tapes.borrow_mut().insert(id, TapeData::default());
+        self.inner.borrow_mut().push_active(id, TapeData::default());
         self.count(0, 1);
         virt(id)
     }
 
     #[inline]
     pub fn push(&self, cb: vk::CommandBuffer, op: Op) {
-        match self.tapes.borrow_mut().get_mut(&(cb.as_raw() & !TAG_MASK)) {
+        let id = cb.as_raw() & !TAG_MASK;
+        let mut inner = self.inner.borrow_mut();
+        match inner.active_mut(id) {
             Some(t) => t.ops.push(op),
             None => self.count(2, 1),
         }
@@ -194,7 +238,9 @@ impl Store {
     }
 
     pub fn push_bytes(&self, cb: vk::CommandBuffer, bytes: &[u8], op: impl FnOnce(u32, u32) -> Op) {
-        match self.tapes.borrow_mut().get_mut(&(cb.as_raw() & !TAG_MASK)) {
+        let id = cb.as_raw() & !TAG_MASK;
+        let mut inner = self.inner.borrow_mut();
+        match inner.active_mut(id) {
             Some(t) => {
                 let at = t.bytes.len() as u32;
                 t.bytes.extend_from_slice(bytes);
@@ -210,11 +256,12 @@ impl Store {
     pub fn batch(&self, cbs: &[vk::CommandBuffer], serial: u64) -> Option<Batch> {
         let mut ids = vec![];
         let mut data = vec![];
-        let mut t = self.tapes.borrow_mut();
+        let mut inner = self.inner.borrow_mut();
+        inner.flush_active();
         for &cb in cbs.iter().filter(|c| is_virtual(**c)) {
             let id = cb.as_raw() & !TAG_MASK;
             // A tape that is gone was counted at its commands; its command buffer is left out (`resolve`).
-            data.push(Mutex::new(t.remove(&id)));
+            data.push(Mutex::new(inner.tapes.remove(&id)));
             ids.push(id);
         }
         if ids.is_empty() {
@@ -227,12 +274,19 @@ impl Store {
     }
 
     pub fn clear(&self) {
-        self.tapes.borrow_mut().clear();
+        let mut inner = self.inner.borrow_mut();
+        inner.active = [None, None];
+        inner.tapes.clear();
     }
 
     #[cfg(test)]
     pub fn ops_of(&self, cb: vk::CommandBuffer) -> Vec<Op> {
-        self.tapes.borrow().get(&(cb.as_raw() & !TAG_MASK)).map(|t| t.ops.clone()).unwrap_or_default()
+        let id = cb.as_raw() & !TAG_MASK;
+        let inner = self.inner.borrow();
+        if let Some((_, d)) = inner.active.iter().flatten().find(|(aid, _)| *aid == id) {
+            return d.ops.clone();
+        }
+        inner.tapes.get(&id).map(|t| t.ops.clone()).unwrap_or_default()
     }
 }
 
@@ -495,6 +549,7 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
     unsafe {
         match op {
             Op::Barrier(s, t, dep, m, b, i) => d.cmd_pipeline_barrier(cb, *s, *t, *dep, m, b, i),
+            Op::MemBarrier2(flags, m) => d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().dependency_flags(*flags).memory_barriers(std::slice::from_ref(m))),
             Op::Barrier2(flags, m, b, i) => d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().dependency_flags(*flags).memory_barriers(m).buffer_memory_barriers(b).image_memory_barriers(i)),
             Op::CopyBuffer(s, t, r) => d.cmd_copy_buffer(cb, *s, *t, r),
             Op::CopyBufferToImage(s, i, l, r) => d.cmd_copy_buffer_to_image(cb, *s, *i, *l, r),
@@ -576,6 +631,15 @@ macro_rules! direct_or_tape {
     };
 }
 
+#[inline]
+fn barrier2_op(flags: vk::DependencyFlags, m: &[vk::MemoryBarrier2<'_>], b: &[vk::BufferMemoryBarrier2<'_>], i: &[vk::ImageMemoryBarrier2<'_>]) -> Op {
+    if b.is_empty() && i.is_empty() && m.len() == 1 {
+        Op::MemBarrier2(flags, own!(MemoryBarrier2, &m[0]))
+    } else {
+        Op::Barrier2(flags, own_all!(MemoryBarrier2, m), own_all!(BufferMemoryBarrier2, b), own_all!(ImageMemoryBarrier2, i))
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 impl Tape {
     pub unsafe fn cmd_pipeline_barrier(&self, cb: vk::CommandBuffer, s: vk::PipelineStageFlags, t: vk::PipelineStageFlags, dep: vk::DependencyFlags, m: &[vk::MemoryBarrier<'_>], b: &[vk::BufferMemoryBarrier<'_>], i: &[vk::ImageMemoryBarrier<'_>]) {
@@ -588,7 +652,7 @@ impl Tape {
             let m: &[vk::MemoryBarrier2] = if di.memory_barrier_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(di.p_memory_barriers, di.memory_barrier_count as usize) } };
             let b: &[vk::BufferMemoryBarrier2] = if di.buffer_memory_barrier_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(di.p_buffer_memory_barriers, di.buffer_memory_barrier_count as usize) } };
             let i: &[vk::ImageMemoryBarrier2] = if di.image_memory_barrier_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(di.p_image_memory_barriers, di.image_memory_barrier_count as usize) } };
-            Op::Barrier2(di.dependency_flags, own_all!(MemoryBarrier2, m), own_all!(BufferMemoryBarrier2, b), own_all!(ImageMemoryBarrier2, i))
+            barrier2_op(di.dependency_flags, m, b, i)
         })
     }
     pub unsafe fn cmd_copy_buffer(&self, cb: vk::CommandBuffer, s: vk::Buffer, t: vk::Buffer, r: &[vk::BufferCopy]) {
@@ -831,5 +895,78 @@ mod tests {
         let v = s.open();
         let r = vk::CommandBuffer::from_raw(0x7f00_0000_1000);
         assert_eq!(real(&[v, r]), [r]);
+    }
+
+    #[test]
+    fn active_tape_switching_and_batch_flush() {
+        let s = Store::default();
+        let (a, b, c) = (s.open(), s.open(), s.open());
+        // c is currently active; switch to a, then b, then back to a, then c.
+        s.push(a, Op::Dispatch(1, 0, 0));
+        s.push(a, Op::Dispatch(2, 0, 0));
+        s.push(b, Op::Dispatch(10, 0, 0));
+        s.push_bytes(a, &[0xaa, 0xbb], |at, len| Op::Push { layout: vk::PipelineLayout::null(), stages: vk::ShaderStageFlags::ALL, offset: 0, at, len });
+        s.push(c, Op::Draw(3, 1, 0, 0));
+        // Batch takes a and c (c is active!) while leaving b intact in Store.
+        let batch = s.batch(&[c, a], 9).unwrap();
+        let tc = batch.tapes[0].lock().unwrap().take().unwrap();
+        let ta = batch.tapes[1].lock().unwrap().take().unwrap();
+        assert_eq!(tc.ops.len(), 1);
+        assert!(matches!(tc.ops[0], Op::Draw(3, 1, 0, 0)));
+        assert_eq!(ta.ops.len(), 3);
+        assert_eq!(ta.bytes, [0xaa, 0xbb]);
+        // b is still retrievable and writable.
+        s.push(b, Op::Dispatch(11, 0, 0));
+        assert_eq!(s.ops_of(b).len(), 2);
+    }
+
+    #[test]
+    fn alternating_cb_pro_avoids_hashmap_spills() {
+        let s = Store::default();
+        let cb = s.open();
+        let pro = s.open();
+        for i in 0..100u32 {
+            s.push(cb, Op::Dispatch(i, 0, 0));
+            s.push(pro, Op::Draw(i, 1, 0, 0));
+        }
+        assert!(s.inner.borrow().tapes.is_empty(), "alternating cb <-> pro must not spill into HashMap");
+        assert_eq!(s.ops_of(cb).len(), 100);
+        assert_eq!(s.ops_of(pro).len(), 100);
+        let batch = s.batch(&[pro, cb], 12).unwrap();
+        let t_pro = batch.tapes[0].lock().unwrap().take().unwrap();
+        let t_cb = batch.tapes[1].lock().unwrap().take().unwrap();
+        assert_eq!(t_pro.ops.len(), 100);
+        assert_eq!(t_cb.ops.len(), 100);
+        for i in 0..100u32 {
+            assert!(matches!(t_cb.ops[i as usize], Op::Dispatch(x, 0, 0) if x == i));
+            assert!(matches!(t_pro.ops[i as usize], Op::Draw(x, 1, 0, 0) if x == i));
+        }
+    }
+
+    #[test]
+    fn barrier2_uses_mem_barrier2_for_single_memory_barrier() {
+        let mb = vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ);
+        let op = barrier2_op(vk::DependencyFlags::BY_REGION, &[mb], &[], &[]);
+        match op {
+            Op::MemBarrier2(flags, stored) => {
+                assert_eq!(flags, vk::DependencyFlags::BY_REGION);
+                assert_eq!(stored.src_stage_mask, mb.src_stage_mask);
+                assert_eq!(stored.src_access_mask, mb.src_access_mask);
+                assert_eq!(stored.dst_stage_mask, mb.dst_stage_mask);
+                assert_eq!(stored.dst_access_mask, mb.dst_access_mask);
+                assert!(stored.p_next.is_null());
+            }
+            _ => panic!("expected Op::MemBarrier2 for single memory barrier"),
+        }
+        // Multiple memory barriers or non-empty image/buffer barriers fall back to Op::Barrier2.
+        let multi = barrier2_op(vk::DependencyFlags::empty(), &[mb, mb], &[], &[]);
+        assert!(matches!(multi, Op::Barrier2(_, ref m, ref b, ref i) if m.len() == 2 && b.is_empty() && i.is_empty()));
+        let ib = vk::ImageMemoryBarrier2::default();
+        let with_img = barrier2_op(vk::DependencyFlags::empty(), &[mb], &[], &[ib]);
+        assert!(matches!(with_img, Op::Barrier2(_, ref m, ref b, ref i) if m.len() == 1 && b.is_empty() && i.len() == 1));
     }
 }

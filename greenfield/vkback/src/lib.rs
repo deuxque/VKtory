@@ -2633,16 +2633,15 @@ impl VulkanBackend {
             return;
         }
         self.census_draw();
-        let trs = self.built[&id].trs.clone();
-        let (pipeline, layout) = (self.built[&id].pipeline, self.built[&id].layout);
+        let b = &self.built[&id];
+        let (trs, pipeline, layout, rect_gs, vb_slots, vb_floats) = (b.trs.clone(), b.pipeline, b.layout, b.rect_gs, b.vb_slots, b.vb_floats);
         // Rectangles (topology 17) without the geometry stage that completes them (`rect_stage`):
         // as victory-gpu's `draw` without one. Direct ones are expanded below; indexed ones are not
         // drawn (draw.rs `draw_indexed`: "indexed rectangles not drawn"); indirect ones are drawn as
         // their first triangle when the pipeline has no per-vertex inputs, else not at all
         // (draw.rs `indirect`, `made_rects`).
-        let rect_gs = self.built[&id].rect_gs;
         if self.rec.topology == 17 && !rect_gs && !call_kind_mesh {
-            let inputs = !self.built[&id].vb_slots.is_empty();
+            let inputs = !vb_slots.is_empty();
             match call {
                 DrawCall::Indexed { .. } => {
                     self.fail("indexed rectangles not drawn (no geometry stage)", || format!("pipeline {id:#x}"));
@@ -2721,7 +2720,7 @@ impl VulkanBackend {
         if self.rec.topology == 17 && !rect_gs
             && let DrawCall::Draw { vertex_count, start_vertex, .. } = call
         {
-            let (slots, floats) = (self.built[&id].vb_slots, self.built[&id].vb_floats);
+            let (slots, floats) = (vb_slots, vb_floats);
             let n = (vertex_count / 3).min(64);
             if vertex_count / 3 > 64 {
                 // Our expansion's cap, not the console's: the rectangles past 64 are not drawn (rule 32).
@@ -2921,8 +2920,8 @@ impl VulkanBackend {
             self.fail("compute pipeline unavailable", || e.to_string());
             return;
         }
-        let tr = self.built[&id].trs.clone();
-        let (pipeline, layout) = (self.built[&id].pipeline, self.built[&id].layout);
+        let b = &self.built[&id];
+        let (tr, pipeline, layout) = (b.trs.clone(), b.pipeline, b.layout);
         if self.builders.contains(&id) {
             self.rt_dispatch(id, direct);
         }
