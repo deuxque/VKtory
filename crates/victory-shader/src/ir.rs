@@ -82,12 +82,38 @@ pub enum Exit {
     Indirect,
 }
 
+/// Inline successor list for a basic block's [`Exit`] (0..=2 edges),
+/// avoiding heap `Vec` allocations during CFG traversals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Successors {
+    items: [usize; 2],
+    len: u8,
+}
+
+impl std::ops::Deref for Successors {
+    type Target = [usize];
+    #[inline]
+    fn deref(&self) -> &[usize] {
+        &self.items[..usize::from(self.len)]
+    }
+}
+
+impl IntoIterator for Successors {
+    type Item = usize;
+    type IntoIter = std::iter::Take<std::array::IntoIter<usize, 2>>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter().take(usize::from(self.len))
+    }
+}
+
 impl Exit {
-    pub fn successors(&self) -> Vec<usize> {
+    #[inline]
+    pub fn successors(&self) -> Successors {
         match *self {
-            Exit::Jump(b) => vec![b],
-            Exit::Branch { taken, not_taken } => vec![taken, not_taken],
-            Exit::End | Exit::Indirect => vec![],
+            Exit::Jump(b) => Successors { items: [b, 0], len: 1 },
+            Exit::Branch { taken, not_taken } => Successors { items: [taken, not_taken], len: 2 },
+            Exit::End | Exit::Indirect => Successors { items: [0, 0], len: 0 },
         }
     }
 }
@@ -316,6 +342,15 @@ fn unspill(
             }
             _ => None,
         }
+    }
+    // Fast path: scalar parking only ever matches `v_writelane_b32` or
+    // `v_readlane_b32`. Skip the full `fields()` + `effects()` pass for the
+    // common case where no lane spill/reload exists.
+    if !list
+        .iter()
+        .any(|inst| matches!(inst.name(), Some("v_writelane_b32" | "v_readlane_b32")))
+    {
+        return Vec::new();
     }
     // VGPRs used by parking alone, the scalar codes the program uses, and
     // per instruction the scalar codes it writes.
@@ -984,12 +1019,9 @@ fn multi_entry_loop(blocks: &[Block], inside: &[bool]) -> Option<(Vec<bool>, Vec
         let mut seen = vec![false; blocks.len()];
         let mut stack = vec![from];
         while let Some(b) = stack.pop() {
-            let next = if forward {
-                blocks[b].exit.successors()
-            } else {
-                blocks[b].preds.clone()
-            };
-            for n in next {
+            let succs = blocks[b].exit.successors();
+            let next: &[usize] = if forward { &succs } else { &blocks[b].preds };
+            for &n in next {
                 if inside[n] && !seen[n] {
                     seen[n] = true;
                     stack.push(n);

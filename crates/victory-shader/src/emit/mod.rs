@@ -652,7 +652,7 @@ pub fn emit(
             let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
             // (with the loops its lanes outside EXEC run taken wave-wide too: [`lower::lane_loops`]; no form
             // without them: it reads a stale lane behind those loops, and no store program needs it)
-            match widen(c, native, p, &splits, why, true) {
+            match widen(c, native, p, &splits, why, true, None) {
                 Ok((shader, _)) => {
                     if why {
                         eprintln!("SCALAR-SPLITS {} branches taken wave-wide", splits.len());
@@ -723,7 +723,21 @@ fn emit_forms(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, &[], std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
+            let initial_needs = lower::take_needs();
+            let initial_wide = if initial_needs.is_empty() {
+                Vec::new()
+            } else {
+                lower::branches_around(st, &initial_needs).unwrap_or_default()
+            };
+            let again = widen(
+                c,
+                native,
+                p,
+                &initial_wide,
+                std::env::var_os("VICTORY_WAVE_WHY").is_some(),
+                false,
+                Some((st, io, res)),
+            );
             match again {
                 Ok(_) => again,
                 // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
@@ -778,26 +792,62 @@ fn widen(
     seed: &[usize],
     why: bool,
     loops: bool,
+    first: Option<(&structure::Structured, &io::Io, &resource::Resources)>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     let mut wide: std::collections::HashSet<usize> = seed.iter().copied().collect();
+    let mut first = first.filter(|_| wide.is_empty());
     loop {
-        let st = structure::structure_wide(p, &wide)?;
-        let mut scalars: Vec<usize> =
-            lower::scalar_splits(p, &st).unwrap_or_default().into_iter().filter(|b| !wide.contains(b)).collect();
-        // Once lanes outside EXEC run code ([`lower::lane_loops`]), the loops they spin in
-        if loops && (!wide.is_empty() || !scalars.is_empty()) {
-            scalars.extend(lower::lane_loops(p, &st).into_iter().filter(|b| !wide.contains(b)));
-            scalars.sort_unstable();
-            scalars.dedup();
-        }
-        if !scalars.is_empty() {
-            wide.extend(scalars);
-            continue;
-        }
-        let io = io::raise(p, native)?;
-        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+        let (made_st, made_io, made_res);
+        let (st, io, res) = match first.take() {
+            Some(f) => {
+                let mut scalars: Vec<usize> = lower::scalar_splits(p, f.0)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|b| !wide.contains(b))
+                    .collect();
+                if loops && (!wide.is_empty() || !scalars.is_empty()) {
+                    scalars.extend(
+                        lower::lane_loops(p, f.0)
+                            .into_iter()
+                            .filter(|b| !wide.contains(b)),
+                    );
+                    scalars.sort_unstable();
+                    scalars.dedup();
+                }
+                if !scalars.is_empty() {
+                    wide.extend(scalars);
+                    continue;
+                }
+                f
+            }
+            None => {
+                made_st = structure::structure_wide(p, &wide)?;
+                let mut scalars: Vec<usize> = lower::scalar_splits(p, &made_st)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|b| !wide.contains(b))
+                    .collect();
+                // Once lanes outside EXEC run code ([`lower::lane_loops`]), the loops they spin in
+                if loops && (!wide.is_empty() || !scalars.is_empty()) {
+                    scalars.extend(
+                        lower::lane_loops(p, &made_st)
+                            .into_iter()
+                            .filter(|b| !wide.contains(b)),
+                    );
+                    scalars.sort_unstable();
+                    scalars.dedup();
+                }
+                if !scalars.is_empty() {
+                    wide.extend(scalars);
+                    continue;
+                }
+                made_io = io::raise(p, native)?;
+                made_res = resource::track(p, &native.layout, native.stage, Some(&made_st))?;
+                (&made_st, &made_io, &made_res)
+            }
+        };
         lower::take_needs();
-        let r = emit_program(c, native, p, &st, &io, &res);
+        let r = emit_program(c, native, p, st, io, res);
         let needs = lower::take_needs();
         // (or translated for 64-lane waves with blocks named all the same)
         let stuck = matches!(&r, Err(ShaderError::Unsupported { what, .. })
@@ -811,7 +861,7 @@ fn widen(
             WIDENED.set(wide.len());
             return r;
         }
-        let more: Vec<usize> = lower::branches_around(&st, &needs)
+        let more: Vec<usize> = lower::branches_around(st, &needs)
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
