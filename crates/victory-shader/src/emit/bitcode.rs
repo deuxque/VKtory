@@ -1346,5 +1346,67 @@ mod tests {
                 })
                 .count()
         }
+
+        pub(crate) fn live_heap_handles(&self) -> Vec<(bool, bool)> {
+            let mut out = Vec::new();
+            for &i in self.blocks.iter().flat_map(|b| &b.body) {
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                    && args.len() >= 4
+                {
+                    let sampler = self.int_k(args[2]).is_some_and(|(_, v)| v != 0);
+                    let nonuniform = self.int_k(args[3]).is_some_and(|(_, v)| v != 0);
+                    out.push((sampler, nonuniform));
+                }
+            }
+            out
+        }
+
+        /// Number of live uses of `dx.op.waveGetLaneIndex` that are NOT masked
+        /// with `& 31` (`Op::Bin(Bin::And, lane, 31)`).
+        pub(crate) fn unmasked_wave_lane_uses(&self) -> usize {
+            let lanes: Vec<V> = self
+                .blocks
+                .iter()
+                .flat_map(|b| &b.body)
+                .filter_map(|&i| match &self.insts[i as usize].op {
+                    Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.waveGetLaneIndex" => {
+                        Some(V::Inst(i))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let mut unmasked = 0;
+            for b in &self.blocks {
+                for &i in b.phis.iter().chain(&b.body) {
+                    let op = &self.insts[i as usize].op;
+                    if let Op::Bin(Bin::And, a, b) = *op
+                        && ((lanes.contains(&a) && self.int_k(b) == Some((32, 31)))
+                            || (lanes.contains(&b) && self.int_k(a) == Some((32, 31))))
+                    {
+                        continue;
+                    }
+                    let uses_lane = match op {
+                        Op::Bin(_, a, b)
+                        | Op::Cmp(_, a, b)
+                        | Op::Store(a, b)
+                        | Op::AtomicRmw(_, a, b) => lanes.contains(a) || lanes.contains(b),
+                        Op::Cast(_, a) | Op::Extract(a, _) | Op::Load(a) => lanes.contains(a),
+                        Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
+                            lanes.contains(a) || lanes.contains(b) || lanes.contains(c)
+                        }
+                        Op::Call(_, args) => args.iter().any(|v| lanes.contains(v)),
+                        Op::Phi(arms) => arms.iter().any(|(v, _)| lanes.contains(v)),
+                        Op::Gep(_, base, idx) => {
+                            lanes.contains(base) || idx.iter().any(|v| lanes.contains(v))
+                        }
+                    };
+                    if uses_lane {
+                        unmasked += 1;
+                    }
+                }
+            }
+            unmasked
+        }
     }
 }
