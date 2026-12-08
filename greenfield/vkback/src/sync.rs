@@ -210,14 +210,11 @@ impl VulkanBackend {
                 }
             }
         }
-        let atts: Vec<u64> = match class {
-            "op: draw" => self.rec.targets.iter().chain(self.rec.depth_target.iter()).map(|t| t.resource).collect(),
-            "op: clear" => self.clear_att.take().into_iter().collect(),
-            _ => vec![],
-        };
+        let (atts_buf, atts_len) = collect_atts(class, &self.rec.targets, self.rec.depth_target, &mut self.clear_att);
+        let atts = &atts_buf[..atts_len];
         // Note uses BEFORE flushing discards so any defensive UNDEFINED -> GENERAL barrier queued
         // here is emitted outside any render pass and before the current op executes.
-        self.rtplace_note_uses(&atts);
+        self.rtplace_note_uses(atts);
         self.flush_rtplace_discards(cb);
         let continuing = class == "op: draw" && self.same_pass();
         if continuing {
@@ -237,7 +234,7 @@ impl VulkanBackend {
             unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
             self.sync_stats.barriers += 1;
         }
-        self.att_written.extend(atts);
+        self.att_written.extend(atts.iter().copied());
         let (st, acc) = Self::class_scope(class);
         self.since.0 |= st;
         let writes_mem = acc.intersects(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE);
@@ -448,9 +445,67 @@ impl VulkanBackend {
     }
 }
 
+#[inline]
+fn collect_atts(class: &str, targets: &[frame::backend::TargetRef], depth: Option<frame::backend::TargetRef>, clear_att: &mut Option<u64>) -> ([u64; 9], usize) {
+    let mut buf = [0u64; 9];
+    let mut len = 0usize;
+    match class {
+        "op: draw" => {
+            for t in targets.iter().take(8) {
+                buf[len] = t.resource;
+                len += 1;
+            }
+            if let Some(d) = depth {
+                buf[len] = d.resource;
+                len += 1;
+            }
+        }
+        "op: clear" => {
+            if let Some(a) = clear_att.take() {
+                buf[0] = a;
+                len = 1;
+            }
+        }
+        _ => {}
+    }
+    (buf, len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collect_atts_matches_vec_order_for_0_1_8_rtvs_and_dsv() {
+        let mk = |r: u64, depth: bool| frame::backend::TargetRef { handle: r, resource: r, desc: None, depth };
+        let dsv = Some(mk(99, true));
+
+        // 0 RTVs, no DSV
+        let mut clr = Some(777);
+        let (b, n) = collect_atts("op: draw", &[], None, &mut clr);
+        assert_eq!(&b[..n], &[] as &[u64]);
+        assert_eq!(clr, Some(777));
+
+        // 0 RTVs + DSV
+        let (b, n) = collect_atts("op: draw", &[], dsv, &mut clr);
+        assert_eq!(&b[..n], &[99]);
+
+        // 1 RTV + DSV
+        let (b, n) = collect_atts("op: draw", &[mk(10, false)], dsv, &mut clr);
+        assert_eq!(&b[..n], &[10, 99]);
+
+        // 8 RTVs + DSV
+        let rtvs: Vec<_> = (1..=8).map(|i| mk(i * 10, false)).collect();
+        let (b, n) = collect_atts("op: draw", &rtvs, dsv, &mut clr);
+        assert_eq!(&b[..n], &[10, 20, 30, 40, 50, 60, 70, 80, 99]);
+
+        // Clear takes clear_att once; other classes are empty.
+        let (b, n) = collect_atts("op: clear", &rtvs, dsv, &mut clr);
+        assert_eq!(&b[..n], &[777]);
+        assert_eq!(clr, None);
+        let (b, n) = collect_atts("op: dispatch", &rtvs, dsv, &mut Some(55));
+        assert_eq!(&b[..n], &[] as &[u64]);
+    }
 
     fn copy(src_offset: u64, dst_offset: u64, size: u64) -> vk::BufferCopy {
         vk::BufferCopy { src_offset, dst_offset, size }
