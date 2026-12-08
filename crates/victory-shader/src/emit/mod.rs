@@ -81,6 +81,8 @@
 //!   It binds nothing.
 
 mod bitcode;
+#[cfg(test)]
+mod buffer_tests;
 mod container;
 mod fp16;
 #[cfg(all(test, windows))]
@@ -712,8 +714,9 @@ fn emit_forms(
 ) -> Result<HostShader, ShaderError> {
     let original = emit_program(c, native, p, st, io, res);
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
-    // trace programs): right once the wave takes that skip together ([`widen`]; the
-    // lowering has named the skipped blocks).
+    // trace programs), or a scalar descriptor joined there (`lower::Lower::split_join`): right
+    // once the wave takes that skip together ([`widen`]; the lowering has named the skipped
+    // blocks).
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
@@ -723,7 +726,9 @@ fn emit_forms(
             let again = widen(c, native, p, &[], std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
             match again {
                 Ok(_) => again,
-                Err(_) => emit_program(c, native, p, st, io, res),
+                // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
+                // rather than no translation)
+                Err(_) => lower::with_split_joins(|| emit_program(c, native, p, st, io, res)),
             }
         }
         other => other,
@@ -742,7 +747,21 @@ fn emit_forms(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+    match emit_program(c, native, &p, &st, &io, &res) {
+        // (a descriptor joined after a per-lane skip, as above: each lane's own rather than
+        // no translation)
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::LANE_MASK => {
+            lower::with_split_joins(|| emit_program(c, native, &p, &st, &io, &res))
+        }
+        r => r,
+    }
+    .map(|(shader, _)| shader)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
+    pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `p` with the per-lane branches around its cross-lane code taken wave-wide
@@ -788,6 +807,8 @@ fn widen(
             if why {
                 eprintln!("WAVE64-WIDE {} branches taken wave-wide", wide.len());
             }
+            #[cfg(test)]
+            WIDENED.set(wide.len());
             return r;
         }
         let more: Vec<usize> = lower::branches_around(&st, &needs)
@@ -799,6 +820,8 @@ fn widen(
             if why {
                 eprintln!("WAVE64-WIDE stopped with {} branches wave-wide: a branch around it cannot be", wide.len());
             }
+            #[cfg(test)]
+            WIDENED.set(wide.len());
             return r;
         }
         wide.extend(more);

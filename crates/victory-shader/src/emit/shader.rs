@@ -371,6 +371,8 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        #[cfg(test)]
+        test_hooks::record(|| name.to_owned());
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);
@@ -507,6 +509,8 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
+        #[cfg(test)]
+        test_hooks::record(|| format!("handle {props0:#x} {props1:#x}"));
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
@@ -944,6 +948,11 @@ impl Shader {
         self.m.named_md("dx.entryPoints", vec![entry]);
 
         let bitcode = self.m.write();
+        #[cfg(test)]
+        {
+            test_hooks::set_heap_handles(self.m.live_heap_handles());
+            test_hooks::set_unmasked_lane_uses(self.m.unmasked_wave_lane_uses());
+        }
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
@@ -1072,5 +1081,47 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    thread_local! {
+        /// `(sampler, nonuniform)` of each live view-heap handle in the last
+        /// finished module on this thread, for tests.
+        pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        /// Number of live unmasked `waveGetLaneIndex` uses in the last finished
+        /// module on this thread, for tests.
+        pub(crate) static UNMASKED_LANE_USES: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+        /// While set ([`recording`]): the `dx.op` calls a translation on this
+        /// thread emits, by name, and its handles' properties, in order.
+        static RECORDED: std::cell::RefCell<Option<Vec<String>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn set_heap_handles(handles: Vec<(bool, bool)>) {
+        HEAP_HANDLES.with(|h| *h.borrow_mut() = handles);
+    }
+
+    pub(super) fn set_unmasked_lane_uses(n: usize) {
+        UNMASKED_LANE_USES.set(n);
+    }
+
+    pub(super) fn record(what: impl FnOnce() -> String) {
+        RECORDED.with(|r| {
+            if let Some(all) = r.borrow_mut().as_mut() {
+                all.push(what());
+            }
+        });
+    }
+
+    /// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
+    pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+        let out = f();
+        let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
+        (out, all)
     }
 }
