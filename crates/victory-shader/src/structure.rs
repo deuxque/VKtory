@@ -21,7 +21,7 @@ mod bools;
 use std::collections::{HashMap, HashSet};
 
 pub use bools::{Atom, Bool, Bools, Meets};
-use bools::Map;
+use bools::{Map, Set};
 #[cfg(test)]
 use bools::MAX_MEET;
 
@@ -358,6 +358,7 @@ impl<'a> Lanes<'a> {
         let mut wrong = Vec::new();
         let mut new_derived = Vec::new();
         let mut seen_derived = HashSet::new();
+        let mut bdd_seen: Set<(Bool, Bool)> = Set::default();
         let mut j = 0;
         let mut p = 0;
         // Checking an argument can resolve another join; it is checked too.
@@ -373,7 +374,7 @@ impl<'a> Lanes<'a> {
                 for (n, a) in self.joins[j].args.clone().into_iter().enumerate() {
                     let (q, taken) = self.incoming[block][n];
                     let e = self.edge(cond[q], q, taken);
-                    let (mut m, d) = self.mask(a);
+                    let (m, d) = self.mask(a);
                     if !was_derived
                         && d
                         && !self.derived_phis.contains(&id)
@@ -381,10 +382,13 @@ impl<'a> Lanes<'a> {
                     {
                         new_derived.push(id);
                     }
-                    if !value {
-                        m = self.b.not(m);
-                    }
-                    if !failed && !self.b.implies(e, m) {
+                    if !failed
+                        && !(if value {
+                            self.b.implies_with(e, m, &mut bdd_seen)
+                        } else {
+                            self.b.disjoint_with(e, m, &mut bdd_seen)
+                        })
+                    {
                         wrong.push(id);
                         failed = true;
                     }
@@ -432,7 +436,9 @@ impl<'a> Lanes<'a> {
         }
         let blocks = &self.p.blocks;
         let b = &mut self.b;
+        let mut forced_cache: Map<Bool, Option<Vec<u8>>> = Map::default();
         let mut gcache: Map<(Bool, Bool), Option<Bool>> = Map::default();
+        let mut bdd_seen: Set<(Bool, Bool)> = Set::default();
         let guards = blocks
             .iter()
             .enumerate()
@@ -448,10 +454,11 @@ impl<'a> Lanes<'a> {
                             None
                         }
                         (&Some(e), _) => *gcache.entry((e, cn)).or_insert_with(|| {
-                            if b.implies(cn, e) {
+                            if b.implies_with(cn, e, &mut bdd_seen) {
                                 None
                             } else {
-                                Some(b.given(e, cn))
+                                let f = forced_cache.entry(cn).or_insert_with(|| b.forced_vars(cn));
+                                Some(b.given_with(e, f.as_deref()))
                             }
                         }),
                     })
@@ -469,7 +476,10 @@ impl<'a> Lanes<'a> {
                 Exit::Branch { taken, not_taken } => {
                     let w = self.when[n].unwrap_or(Bool::FALSE);
                     let cn = cond[n];
-                    let when = *when_cache.entry((w, cn)).or_insert_with(|| b.given(w, cn));
+                    let when = *when_cache.entry((w, cn)).or_insert_with(|| {
+                        let f = forced_cache.entry(cn).or_insert_with(|| b.forced_vars(cn));
+                        b.given_with(w, f.as_deref())
+                    });
                     LaneExit::Branch {
                         when,
                         taken,
@@ -703,11 +713,15 @@ impl<'a> Lanes<'a> {
             return Some((m, derived));
         }
         if !self.unresolved.contains(&id) {
+            let mut bdd_seen: Set<(Bool, Bool)> = Set::default();
             for value in [true, false] {
-                let b = &mut self.b;
+                let b = &self.b;
                 let holds = forward.iter().all(|&(e, m)| {
-                    let m = if value { m } else { b.not(m) };
-                    b.implies(e, m)
+                    if value {
+                        b.implies_with(e, m, &mut bdd_seen)
+                    } else {
+                        b.disjoint_with(e, m, &mut bdd_seen)
+                    }
                 });
                 if holds {
                     self.joins.push(Join {
