@@ -94,11 +94,11 @@ impl VulkanBackend {
             // GPU-filled: the description is kept from the first fill (no provider call), shared, not
             // copied (a deep clone of its subresources per refresh before).
             let kept = if old == GPU_FILLED { self.fill_info.get(&id).cloned() } else { None };
-            // A partly filled texture due by time alone: read again only if more of its memory is mapped now.
+            // A partly filled texture due by time alone: read again only if its mapped backing changed.
             let timer = self.texw.by_timer(id);
             if let (true, Some(info)) = (timer, kept.as_ref()) {
-                let held = self.tm.as_ref().map_or(0, |t| t.backing_held(fill::address_of(info), fill::tiled_of(info)).iter().map(|r| r.1).sum());
-                if self.texw.partial_unchanged(id, held) {
+                let fp = self.tm.as_ref().map_or(0, |t| t.backing_fingerprint(fill::address_of(info), fill::tiled_of(info)));
+                if self.texw.partial_unchanged(id, fp) {
                     continue;
                 }
             }
@@ -122,12 +122,12 @@ impl VulkanBackend {
                             self.refreshed.1 += info.contents_bytes;
                             let t1 = crate::tick::Tick::now();
                             let (pieces, partial) = work.last().map(|w| (w.pieces.clone(), w.partial)).unwrap_or_default();
-                            let held: u64 = pieces.iter().map(|r| r.1).sum();
                             self.texw.set_dev(id, pieces);
                             self.pf("tex:  of which watch upkeep (set_dev)", t1);
                             if partial {
+                                let fp = self.tm.as_ref().map_or(0, |t| t.backing_fingerprint(fill::address_of(&info), fill::tiled_of(&info)));
                                 let named = self.naming.contains_key(&id);
-                                self.texw.partial(id, held, named);
+                                self.texw.partial(id, fp, named);
                             } else {
                                 self.texw.partial_complete(id, timer);
                                 self.refill_recovered(id);

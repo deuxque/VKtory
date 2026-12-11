@@ -33,6 +33,54 @@ pub fn merge(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
     out
 }
 
+#[inline]
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(27)
+}
+
+#[inline]
+fn fold_run(h: u64, off: u64, backing: u64, len: u64) -> u64 {
+    let h = if h == 0 { 0xcbf2_9ce4_8422_2325 } else { h };
+    mix(mix(mix(h, off), backing), len)
+}
+
+/// Zero-allocation fingerprint of the currently mapped `(title_offset, backing_addr, len)` runs
+/// across `[addr, addr + len)`. Contiguous runs (adjacent in both title offset and backing address)
+/// are coalesced so split vs. merged lookups hash identically, while gaps, offset moves, or
+/// in-place backing-page swaps (`CopyPageMappingsBatchX`) produce distinct fingerprints.
+/// Returns `0` when no page in `[addr, addr + len)` is mapped.
+pub(crate) fn fingerprint_runs(addr: u64, len: u64, mut backing: impl FnMut(u64) -> Option<(u64, u64)>) -> u64 {
+    const TEX_PAGE: u64 = crate::texwatch::PAGE;
+    let mut h = 0u64;
+    let mut run: Option<(u64, u64, u64)> = None;
+    let mut at = 0u64;
+    while at < len {
+        let Some((b, remaining)) = backing(addr + at) else {
+            at = ((addr + at) / TEX_PAGE + 1) * TEX_PAGE - addr;
+            continue;
+        };
+        let n = remaining.max(1).min(len - at);
+        match run {
+            Some((off, bs, rl)) if off + rl == at && bs + rl == b => {
+                run = Some((off, bs, rl + n));
+            }
+            prev => {
+                if let Some((off, bs, rl)) = prev {
+                    h = fold_run(h, off, bs, rl);
+                }
+                run = Some((at, b, n));
+            }
+        }
+        at += n;
+    }
+    if let Some((off, bs, rl)) = run {
+        h = fold_run(h, off, bs, rl);
+        if h == 0 { 1 } else { h }
+    } else {
+        0
+    }
+}
+
 impl TitleMemory {
     pub fn new(m: Arc<Memory>) -> TitleMemory {
         TitleMemory { m, blocks: vec![], committed: BTreeMap::new(), pending: vec![], next: 0, applied_bytes: 0 }
@@ -181,6 +229,12 @@ impl TitleMemory {
         }
         out
     }
+
+    /// Fingerprint of the mapped `(title_offset, backing_addr, len)` runs of `[addr, addr + len)`
+    /// for [`crate::texwatch::TexWatch::partial_unchanged`], with zero heap allocations.
+    pub fn backing_fingerprint(&self, addr: u64, len: u64) -> u64 {
+        fingerprint_runs(addr, len, |a| self.backing(a))
+    }
 }
 
 impl Drop for TitleMemory {
@@ -188,5 +242,53 @@ impl Drop for TitleMemory {
         for b in self.blocks.drain(..) {
             let _ = self.m.decommit(&b);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_runs_empty_is_zero() {
+        assert_eq!(fingerprint_runs(0x5_0000_0000, 0x8_0000, |_| None), 0);
+        assert_eq!(fingerprint_runs(0x5_0000_0000, 0, |_| Some((0x1000_0000, PAGE))), 0);
+    }
+
+    #[test]
+    fn fingerprint_runs_coalesces_contiguous_and_separates_gaps() {
+        let base = 0x5_0000_0000u64;
+        let split = fingerprint_runs(base, 2 * PAGE, |a| {
+            let off = a - base;
+            Some((0x1000_0000 + off, PAGE))
+        });
+        let merged = fingerprint_runs(base, 2 * PAGE, |a| {
+            let off = a - base;
+            Some((0x1000_0000 + off, 2 * PAGE - off))
+        });
+        assert_ne!(split, 0);
+        assert_eq!(split, merged, "contiguous split vs merged lookups must match");
+
+        // Page 0 and page 2 mapped to contiguous backing with an unmapped hole at page 1
+        // must not coalesce into the same fingerprint as pages 0 and 1 mapped contiguously.
+        let with_hole = fingerprint_runs(base, 3 * PAGE, |a| match a - base {
+            0 => Some((0x1000_0000, PAGE)),
+            x if x == 2 * PAGE => Some((0x1000_0000 + PAGE, PAGE)),
+            _ => None,
+        });
+        assert_ne!(split, with_hole, "unmapped hole between pages must change fingerprint");
+    }
+
+    #[test]
+    fn fingerprint_runs_distinguishes_offset_and_backing_for_same_byte_count() {
+        let base = 0x5_0000_0000u64;
+        // Same 64 KiB mapped count: page 0 at backing B1 vs page 0 swapped in place to backing B2.
+        let p0_b1 = fingerprint_runs(base, 8 * PAGE, |a| (a == base).then_some((0x2000_0000, PAGE)));
+        let p0_b2 = fingerprint_runs(base, 8 * PAGE, |a| (a == base).then_some((0x2001_0000, PAGE)));
+        assert_ne!(p0_b1, p0_b2, "in-place backing-page swap with identical byte sum must change fingerprint");
+
+        // Same 64 KiB mapped count and same backing B1, moved from page 0 to page 1.
+        let p1_b1 = fingerprint_runs(base, 8 * PAGE, |a| (a == base + PAGE).then_some((0x2000_0000, PAGE)));
+        assert_ne!(p0_b1, p1_b1, "moving mapped page to a different title offset must change fingerprint");
     }
 }

@@ -247,9 +247,9 @@ impl VulkanBackend {
                     self.watch_texture(id, img, &info, pieces);
                     if partial {
                         // Zeros where its memory is not mapped yet: read again as pages come (`TexWatch::partial`).
-                        let held = self.tm.as_ref().map_or(0, |t| t.backing_held(address_of(&info), tiled_of(&info)).iter().map(|r| r.1).sum());
+                        let fp = self.tm.as_ref().map_or(0, |t| t.backing_fingerprint(address_of(&info), tiled_of(&info)));
                         let named = self.naming.contains_key(&id);
-                        self.texw.partial(id, held, named);
+                        self.texw.partial(id, fp, named);
                     }
                     self.pf("fill:  of which keys, fill info, watch_texture", ts);
                     return Ok(());

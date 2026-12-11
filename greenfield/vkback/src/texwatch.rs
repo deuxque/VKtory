@@ -68,10 +68,10 @@ pub struct TexWatch {
     /// Texture-seconds that ended, per [`Stale`] state (counters).
     stale_secs: [f64; 3],
     /// Fills from the mapped part of a texture's memory, zeros for the rest ([`TexWatch::partial`]; counter), and
-    /// reads of one skipped because nothing more of it was mapped and nothing written (counter).
+    /// reads of one skipped because its mapped backing fingerprint did not change and nothing was written (counter).
     pub partial_fills: u64,
     pub partial_skipped: u64,
-    /// Partly filled textures: the bytes of their memory mapped at that fill.
+    /// Partly filled textures: fingerprint of their mapped `(title_offset, backing_addr, len)` runs at that fill.
     partial_held: HashMap<u64, u64>,
     /// Textures made dirty by their retry's time alone, no write reported since ([`TexWatch::tick`]), and those
     /// written while they waited (`take_dirty` hurried them: their next try is for a write).
@@ -220,7 +220,7 @@ impl TexWatch {
 
     /// `id` was filled from the mapped part of its memory: read again in [`PARTIAL_EVERY`] presents,
     /// sooner when its memory is reported written (a page mapped there is reported as a write).
-    /// `held`: the bytes of its memory mapped at this fill ([`TexWatch::partial_unchanged`]).
+    /// `held`: backing fingerprint of the mapped runs at this fill ([`TexWatch::partial_unchanged`]).
     /// `named`: a slot names it now.
     pub fn partial(&mut self, id: u64, held: u64, named: bool) {
         if !self.of.contains_key(&id) {
@@ -270,8 +270,8 @@ impl TexWatch {
         !self.timer.is_empty() && self.timer.remove(&id)
     }
 
-    /// Whether partly filled `id` has `held` bytes of its memory mapped as at its last fill (then nothing new to
-    /// read: it waits [`PARTIAL_EVERY`] presents again, counted).
+    /// Whether partly filled `id` still has the same mapped backing fingerprint `held` as at its
+    /// last fill (then nothing new to read: it waits [`PARTIAL_EVERY`] presents again, counted).
     pub fn partial_unchanged(&mut self, id: u64, held: u64) -> bool {
         if self.partial_held.get(&id) != Some(&held) {
             return false;
@@ -514,6 +514,27 @@ mod tests {
         w.filled(1);
         assert_eq!(w.stale_report().1, [0, 0, 0]);
         assert_eq!(w.partial_fills, 2);
+    }
+
+    #[test]
+    fn partial_unchanged_detects_in_place_remap_fingerprint_change() {
+        let mut w = TexWatch::default();
+        let base = 0x5_0000_0000u64;
+        w.add(1, (base, 8 * PAGE), vec![]);
+        let fp1 = crate::tmem::fingerprint_runs(base, 8 * PAGE, |a| (a == base).then_some((0x2000_0000, PAGE)));
+        let fp2 = crate::tmem::fingerprint_runs(base, 8 * PAGE, |a| (a == base).then_some((0x2001_0000, PAGE)));
+        w.partial(1, fp1, true);
+        w.tick(PARTIAL_EVERY);
+        assert_eq!(w.take_dirty(), vec![1]);
+        assert!(w.by_timer(1));
+        assert!(w.partial_unchanged(1, fp1));
+        assert_eq!(w.partial_skipped, 1);
+        // After an in-place page swap (same 64 KiB total mapped bytes), timer retry must refill.
+        assert!(!w.partial_unchanged(1, fp2));
+        w.partial_complete(1, true);
+        w.filled(1);
+        assert_eq!(w.partial_done_timer, 1);
+        assert_eq!(w.partial_done_named, 1);
     }
 
     #[test]
